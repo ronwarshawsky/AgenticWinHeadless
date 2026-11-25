@@ -14,6 +14,19 @@ Several agents can work at the same time through the same MCP server. The backgr
 
 It is an MCP server for Codex, Claude Code, Cursor and other MCP clients. It is meant for apps that can only be operated through their GUI. If something has a CLI, an API or its own MCP server, use that instead.
 
+## What's new in this fork
+
+This development snapshot builds on BgDesk 2.0.0. It adds:
+
+- **Session status:** `bgdesk status` and the `desktop_status` MCP tool report the existing host, child session, agent and work areas without starting a session or creating an area.
+- **Existing application views:** `open_console_view` shows a read-only view of a process's console buffer. `open_window_view` provides an interactive view of a selected native window; applications and controls differ in how they handle posted input, so verify the result in the application.
+- **Workplace control coordination:** Takeover is denied while an agent action is running; control is not handed back while user input is still being processed.
+- **Desktop viewer improvements:** The tray icon, close/reopen behavior, Ctrl+mouse-wheel view zoom and movement of area-filling windows have been updated. Zoom changes the viewer scale, not the background session's resolution. These viewer changes need further end-to-end validation.
+- **Lifecycle cleanup:** Agent disconnect and forced-exit cleanup have been exercised against a real background session to reduce leftover work areas and processes.
+- **Windows installer:** A per-user x64 MSI packages both executables. The experimental, unsigned [development prerelease](https://github.com/ronwarshawsky/background-computer-use/releases/tag/dev-0.1.0-20261124) was tested for installation, installed CLI/MCP status and uninstallation.
+
+**Current limitations:** Browser-window handoff is disabled because the captured image cannot yet be reliably verified against the selected browser tab. Native-window input and workplace coordination have passed focused real-session tests, but one coordination run timed out; they are not a guarantee for every application. Changing the actual background-session resolution is not yet implemented. This snapshot is not a production release.
+
 ### Development MSI
 
 On Windows x64 with the .NET 10 SDK and WiX 5 installed, run `pwsh -File .\build-msi.ps1` to build a per-user MSI in `artifacts`. Pass `-Wix` with the path to `wix.exe` if it is not on PATH. The package includes both self-contained executables and installs separately from upstream BgDesk. It does not enable Windows child sessions or modify agent configuration; use the installed `bgdesk.exe enable` and `bgdesk.exe install <agent>` commands when those setup steps are needed. Windows child-session support and authorization are still required. The current browser-window handoff remains unavailable until its capture path is verified.
