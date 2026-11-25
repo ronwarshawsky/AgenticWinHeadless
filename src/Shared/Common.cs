@@ -8,7 +8,7 @@ namespace BgDesk;
 
 public static class Common
 {
-    public const string AgentPipe = "bgdesk-agent";
+    public const string AgentPipe = "bgdesk-codex-agent";
     public const string AutostartValue = "BgDeskAgent";
     public const string AutostartKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -20,7 +20,7 @@ public static class Common
     {
         get
         {
-            var d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BgDesk");
+            var d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BgDesk-Codex");
             Directory.CreateDirectory(d);
             return d;
         }

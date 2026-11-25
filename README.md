@@ -1,5 +1,11 @@
 # Background Computer Use for Windows (BgDesk)
 
+> **Development snapshot:** This fork contains work in progress based on BgDesk
+> 2.0.0. Browser-window handoff, viewer zoom, and close/reopen behavior are not
+> validated for production; cross-session Chrome handoff tests currently fail.
+> Browser handoff requires the separate Notepad Manager browser bridge. The
+> installer below targets the original upstream release, not this fork.
+
 Background computer use for coding agents on Windows: the agent works on a hidden desktop of its own while you keep using your PC.
 
 Coding agents that drive a GUI on Windows take over the screen you are working on: the pointer moves, focus jumps, and touching the machine breaks the run. BgDesk gives the agent a Windows desktop that you never see. The agent clicks, types and drags there with real input while your monitors, pointer and keyboard stay yours.
@@ -7,6 +13,10 @@ Coding agents that drive a GUI on Windows take over the screen you are working o
 Several agents can work at the same time through the same MCP server. The background desktop is one large screen divided into areas that do not overlap, and each agent gets one: its own 1440x900 screen with its own windows. Opening the **agent workplace** (`bgdesk workplace`) in your browser shows every agent's screen live, lets you click one to watch it full size with its timeline, and lets you take it over with your own mouse and keyboard through the same isolated routes the agent uses.
 
 It is an MCP server for Codex, Claude Code, Cursor and other MCP clients. It is meant for apps that can only be operated through their GUI. If something has a CLI, an API or its own MCP server, use that instead.
+
+### Development MSI
+
+On Windows x64 with the .NET 10 SDK and WiX 5 installed, run `pwsh -File .\build-msi.ps1` to build a per-user MSI in `artifacts`. Pass `-Wix` with the path to `wix.exe` if it is not on PATH. The package includes both self-contained executables and installs separately from upstream BgDesk. It does not enable Windows child sessions or modify agent configuration; use the installed `bgdesk.exe enable` and `bgdesk.exe install <agent>` commands when those setup steps are needed. Windows child-session support and authorization are still required. The current browser-window handoff remains unavailable until its capture path is verified.
 
 ## Install
 
@@ -72,7 +82,7 @@ BgDesk uses a Windows **child session**, a documented loopback Remote Desktop se
 | --- | --- | --- |
 | `bgdeskw host` | your session | Hosts the Remote Desktop control off-screen, keeps the child session alive, and serves the agent workplace on `127.0.0.1`. Tray icon to open the workplace, look at the background session or stop it. Independent of the MCP client: if it stops, the next tool call reconnects to the same session with its apps still open. |
 | `bgdeskw agent` | child session | Captures the screen and sends real mouse and keyboard input. Listens on a current-user-only named pipe. |
-| `bgdesk mcp` | wherever the MCP client starts it | stdio MCP server. Starts the desktop on the first tool call. |
+| `bgdesk mcp` | wherever the MCP client starts it | stdio MCP server. Starts the desktop when a tool needs it; `desktop_status` only inspects the existing session. |
 
 ## Layers
 
@@ -133,6 +143,8 @@ Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone C
 
 ## Tools
 
+`desktop_status` reports whether the existing host and background agent are reachable, along with the child session ID, active layer IDs, and a reason when the desktop is not ready. It does not start a desktop or create an agent layer. The same information is available with `bgdesk status`.
+
 | Tool | What it does |
 | --- | --- |
 | `screenshot` | PNG of the agent's layer, 1440x900. Coordinates for the tools below are pixels of this image. |
@@ -144,9 +156,12 @@ Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone C
 | `type` | Unicode text. |
 | `launch` | Start a program, document, folder or web address in the agent's layer. Says so when the program opened no window. |
 | `list_windows` | Visible windows in the agent's layer with rectangles. |
+| `open_console_view` | Open a read-only, live view of the visible console buffer for an explicitly selected process ID. The target remains in its original session. |
 | `clipboard_read`, `clipboard_write` | Text on the layer's clipboard, which is separate from yours and from other layers'. |
 | `ask_user` | Ask the user to step in through the agent workplace (for a login, captcha, payment or decision) and wait for them to take over and hand the screen back, or to dismiss the request. |
 | `desktop_stop` | Close the agent's layer and everything running on it. |
+
+`open_console_view` never sends input to the target. It tries direct console attachment and, when Windows refuses and the target is in the host session, uses a local helper in that session. The view shows the console buffer, which can differ from the presentation or scrollback of Windows Terminal and other ConPTY hosts. Access failures and process exits are reported. Console content is not stored on disk; background layers under the same Windows account are not a security boundary.
 
 ## CLI
 

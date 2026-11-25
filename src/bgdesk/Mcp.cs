@@ -36,6 +36,7 @@ static class Mcp
 
     static JsonArray Tools() =>
     [
+        Tool("desktop_status", "Report the current background session and host status without starting a session or creating an agent layer."),
         Tool("screenshot", "Capture your layer: your own 1440x900 area of a background Windows desktop that the user does not see and that no other agent shares. Start programs in it with launch. Coordinates for every other tool are pixels of this image."),
         Tool("click", "Click in your layer.",
             Xy().With("button", P("string", "left (default), right or middle"))
@@ -63,6 +64,12 @@ static class Mcp
         Tool("launch", "Start a program, document, folder or URL in your layer; its windows open there. Chromium browsers and Electron apps get a profile of their own per layer, so they start without the user's logins. When a program only passes its work to a copy already running, the result says so.",
             new JsonObject { ["command"] = P("string", "Executable, file path or URL"), ["args"] = P("string", "Command-line arguments"), ["cwd"] = P("string", "Working directory") }, "command"),
         Tool("list_windows", "List the visible windows in your layer with their rectangles."),
+        Tool("open_console_view", "Open a read-only live view of one existing process's visible console buffer.",
+            new JsonObject { ["pid"] = P("integer", "Process ID attached to the console") }, "pid"),
+        Tool("open_window_view", "Open an interactive background view of an explicitly selected native window. Browser windows are unavailable until their captured page can be verified.",
+            new JsonObject { ["pid"] = P("integer", "Window owner process ID"), ["hwnd"] = P("integer", "Top-level Windows window handle"),
+                ["browser_host_pid"] = P("integer", "Notepad Manager browser bridge process ID"), ["tab_id"] = P("integer", "Exact browser tab ID"),
+                ["window_id"] = P("integer", "Exact browser window ID"), ["url"] = P("string", "Exact current browser tab URL") }, "pid", "hwnd"),
         Tool("clipboard_read", "Read text from your layer's clipboard (separate from the user's clipboard and from other agents')."),
         Tool("clipboard_write", "Put text on your layer's clipboard.", new JsonObject { ["text"] = P("string", "Text") }, "text"),
         Tool("ask_user", "Ask the user for help when you cannot go on without them: a login, a captcha, a payment, or a decision that is theirs. The user sees your message in the agent workplace, can take over your screen, and hands it back. The call waits for that (up to wait_seconds), then tells you what happened. Take a screenshot afterwards: the screen will have changed.",
@@ -119,18 +126,73 @@ static class Mcp
 
     static JsonObject CallTool(string name, JsonObject args)
     {
+        System.Diagnostics.Process? windowSource = null;
+        var windowOpened = false;
         try
         {
+            if (name == "desktop_status") return Text(Desktop.Status().ToJsonString());
             Desktop.EnsureUp();
             var q = (JsonObject)args.DeepClone();
             q["op"] = name switch { "list_windows" => "windows", "desktop_stop" => "release", _ => name };
+            if (name == "open_console_view")
+            {
+                var pid = (int?)q["pid"] ?? throw new ArgumentException("pid is required");
+                if (pid <= 0) throw new ArgumentException("pid must be positive");
+                using var target = System.Diagnostics.Process.GetProcessById(pid);
+                if (target.HasExited) throw new InvalidOperationException("The selected process exited");
+                q["start_time"] = target.StartTime.ToUniversalTime().Ticks;
+            }
+            if (name == "open_window_view")
+            {
+                var pid = (int?)q["pid"] ?? throw new ArgumentException("pid is required");
+                var hwnd = (long?)q["hwnd"] ?? throw new ArgumentException("hwnd is required");
+                if (pid <= 0 || hwnd <= 0) throw new ArgumentException("Invalid window identity");
+                using var target = System.Diagnostics.Process.GetProcessById(pid);
+                using var self = System.Diagnostics.Process.GetCurrentProcess();
+                if (target.HasExited || target.SessionId != self.SessionId) throw new InvalidOperationException("Window must be in the BgDesk host session");
+                var browser = target.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || target.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase);
+                if (browser)
+                {
+                    // PrintWindow can return success while Chromium is still displaying a stale or blank
+                    // page. The bridge verifies tab identity, not the pixels. Do not allow a viewer to
+                    // post input until a capture path has been validated against the selected tab.
+                    throw new InvalidOperationException("Browser window handoff is unavailable: the captured page cannot yet be verified against the selected tab.");
+                }
+                var start = target.StartTime.ToUniversalTime().Ticks;
+                var source = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
+                windowSource = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe"))
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    ArgumentList = { "window-source", pid.ToString(), start.ToString(), hwnd.ToString(), source },
+                }) ?? throw new IOException("Could not start window helper");
+                q["source"] = source;
+            }
             // Each MCP server process is one agent and works on its own layer, which the agent side
             // creates on first use and removes when this connection ends.
             q["layer"] = LayerKey;
             q["owner"] = name != "desktop_stop";
             // The workplace page names each layer after the program that is using it.
             if (!string.IsNullOrWhiteSpace(ClientName)) q["agent"] = ClientName;
-            var r = Program.Check(Client.Call(q));
+            var response = Client.Call(q);
+            if (name == "open_console_view" && response["attach_error"] is not null)
+            {
+                var pid = (int)q["pid"]!;
+                using var target = System.Diagnostics.Process.GetProcessById(pid);
+                using var self = System.Diagnostics.Process.GetCurrentProcess();
+                if (target.HasExited || target.StartTime.ToUniversalTime().Ticks != (long)q["start_time"]!)
+                    throw new InvalidOperationException("The selected process exited or its identity changed");
+                if (target.SessionId != self.SessionId)
+                    throw new InvalidOperationException($"Direct attachment failed (Windows error {response["attach_error"]}) and the selected process is outside the BgDesk host session");
+                var relay = ConsoleRelay.Start(pid, (long)q["start_time"]!);
+                try
+                {
+                    q["relay"] = relay.Name;
+                    response = Client.Call(q);
+                    Program.Check(response);
+                }
+                catch { relay.Dispose(); throw; }
+            }
+            var r = Program.Check(response);
             if (name == "desktop_stop") return Text("layer closed");
             // The user has this layer, or worked in it since the agent last looked: nothing was done, and that is said plainly (it is not a failure).
             if (r["held"] is not null) return Text((string)r["notice"]!);
@@ -152,6 +214,13 @@ static class Mcp
                     return Text((string)r["text"]!);
                 case "launch":
                     return Text((string?)r["note"] ?? $"started (pid {r["pid"]})", r["note"] is not null);
+                case "open_console_view":
+                    if ((int?)r["pid"] is null) throw new IOException("Console viewer did not report its process ID");
+                    return Text($"Opened read-only console view (viewer pid {r["pid"]}, transport {(string?)r["transport"] ?? "unknown"}).");
+                case "open_window_view":
+                    if ((int?)r["pid"] is null) throw new IOException("Window viewer did not report its process ID");
+                    windowOpened = true;
+                    return Text($"Opened window view (viewer pid {r["pid"]}); input is posted and application effects require verification.");
                 default:
                     // An action done without taking the front may be ignored by an app; say when nothing showed.
                     var text = r["changed"] is { } c && !(bool)c
@@ -163,6 +232,14 @@ static class Mcp
         catch (Exception ex)
         {
             return Text(ex.Message, true);
+        }
+        finally
+        {
+            if (windowSource is not null)
+            {
+                if (!windowOpened) { try { if (!windowSource.HasExited) windowSource.Kill(); } catch (InvalidOperationException) { } }
+                windowSource.Dispose();
+            }
         }
     }
 }

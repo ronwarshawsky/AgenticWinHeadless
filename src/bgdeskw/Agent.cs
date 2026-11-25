@@ -85,16 +85,24 @@ static class Agent
                             else if (layerKey is not null && op is not ("ping" or "front" or "describe" or "ontop" or "logoff"))
                             {
                                 // While the user has the layer, or has just worked in it, an agent's action is not carried out.
-                                var held = Layers.IsLooking(op) ? null : Layers.GateAgent(layerKey);
-                                if (held is not null)
+                                Layer? admitted = null;
+                                try
                                 {
-                                    Layers.Track(layerKey, (string?)q["agent"], op, Layers.Summarize(q), () => new JsonObject { ["held"] = true });
-                                    res = new JsonObject { ["held"] = true, ["notice"] = held };
+                                    var held = Layers.IsLooking(op) ? null : Layers.GateAgent(layerKey, out admitted);
+                                    if (held is not null)
+                                    {
+                                        Layers.Track(layerKey, (string?)q["agent"], op, Layers.Summarize(q), () => new JsonObject { ["held"] = true });
+                                        res = new JsonObject { ["held"] = true, ["notice"] = held };
+                                    }
+                                    else
+                                    {
+                                        if (op == "screenshot") Layers.AgentLooked(layerKey);
+                                        res = Layers.Track(layerKey, (string?)q["agent"], op, Layers.Summarize(q), () => Handle(q));
+                                    }
                                 }
-                                else
+                                finally
                                 {
-                                    if (op == "screenshot") Layers.AgentLooked(layerKey);
-                                    res = Layers.Track(layerKey, (string?)q["agent"], op, Layers.Summarize(q), () => Handle(q));
+                                    if (admitted is not null) Layers.FinishAgentAction(admitted);
                                 }
                             }
                             else res = Handle(q);
@@ -178,6 +186,15 @@ static class Agent
                     var (pid, note) = Layers.Launch(layer, (string)q["command"]!, (string?)q["args"] ?? "", (string?)q["cwd"]);
                     return new JsonObject { ["pid"] = pid, ["note"] = note, ["route"] = "in-place" };
                 });
+            case "open_console_view":
+                return Layers.RunInPlace(key, layer => ConsoleView.Open(layer,
+                    (int?)q["pid"] ?? throw new ArgumentException("pid is required"),
+                    (long?)q["start_time"] ?? throw new ArgumentException("process creation time is required"),
+                    (string?)q["relay"]));
+            case "open_window_view":
+                return Layers.RunInPlace(key, layer => WindowView.Open(layer,
+                    (string?)q["source"] ?? throw new ArgumentException("window source is required"),
+                    (int?)q["pid"] ?? throw new ArgumentException("pid is required")));
             case "clipboard_read":
                 return new JsonObject { ["text"] = Layers.LayerClipboardText(key), ["route"] = "in-place" };
             case "clipboard_write":

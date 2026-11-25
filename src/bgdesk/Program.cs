@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -15,6 +16,8 @@ static class Program
         {
             switch (args.FirstOrDefault())
             {
+                case "console-read" when args.Length == 3:
+                    return ConsoleRead.Run(args[1], args[2]);
                 case "mcp":
                     Mcp.Run();
                     return 0;
@@ -29,15 +32,7 @@ static class Program
                     Console.WriteLine(on ? "child sessions enabled" : "child sessions disabled");
                     return 0;
                 case "status":
-                    Common.WTSIsChildSessionsEnabled(out var enabled);
-                    var st = Common.ReadState();
-                    Console.WriteLine(new JsonObject
-                    {
-                        ["childSessionsEnabled"] = enabled,
-                        ["hostAlive"] = Common.HostAlive(st),
-                        ["host"] = st?.DeepClone(),
-                        ["agentReachable"] = AgentClient.Reachable(),
-                    }.ToJsonString());
+                    Console.WriteLine(Desktop.Status().ToJsonString());
                     return 0;
                 case "up":
                     Desktop.EnsureUp(args.Length > 1 ? int.Parse(args[1]) : 0, args.Length > 2 ? int.Parse(args[2]) : 0);
@@ -115,6 +110,55 @@ static class Browsers
 
 static class Desktop
 {
+    /// <summary>Read the current state without starting or stopping a desktop or creating a layer.</summary>
+    public static JsonObject Status()
+    {
+        var enabledKnown = Common.WTSIsChildSessionsEnabled(out var enabled);
+        var childKnown = Common.WTSGetChildSessionId(out var childSession);
+        var host = Common.ReadState();
+        var hostAlive = Common.HostAlive(host);
+        JsonObject? agent = null;
+        string? agentError = null;
+        try
+        {
+            using var pipe = new NamedPipeClientStream(".", Common.AgentPipe, PipeDirection.InOut, PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            pipe.Connect(300);
+            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
+            using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+            writer.WriteLine("{\"op\":\"ping\"}");
+            var line = reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            agent = JsonNode.Parse(line ?? throw new IOException("The agent closed its connection."))?.AsObject()
+                ?? throw new IOException("The agent returned an invalid status.");
+            if ((bool?)agent["ok"] != true) throw new IOException((string?)agent["error"] ?? "The agent rejected its status request.");
+            agent.Remove("ok");
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            agent = null;
+            agentError = error.Message;
+        }
+        var reachable = agent is not null;
+        var ready = hostAlive && reachable && (string?)host?["state"] is "logged-in" or "connected";
+        var detail = ready ? null
+            : !enabledKnown ? "Windows child-session availability could not be determined."
+            : !enabled ? "Windows child sessions are disabled."
+            : !hostAlive ? "The background desktop host is not running."
+            : !reachable ? "The background session agent is not reachable."
+            : $"The background desktop host reports state '{(string?)host?["state"] ?? "unknown"}'.";
+        return new JsonObject
+        {
+            ["childSessionsEnabled"] = enabledKnown ? enabled : null,
+            ["childSessionId"] = childKnown && childSession != uint.MaxValue ? (long)childSession : null,
+            ["hostAlive"] = hostAlive,
+            ["host"] = host?.DeepClone(),
+            ["agentReachable"] = reachable,
+            ["agent"] = agent,
+            ["agentError"] = agentError,
+            ["ready"] = ready,
+            ["detail"] = detail,
+        };
+    }
+
     public static void EnsureUp(int width = 0, int height = 0, int timeoutSec = 120)
     {
         if (Ready()) return;
@@ -146,12 +190,7 @@ static class Desktop
                 if (!restarted && DateTime.UtcNow - silentSince > TimeSpan.FromSeconds(45))
                 {
                     restarted = true;
-                    if (Common.WTSGetChildSessionId(out var id) && id != uint.MaxValue) Common.WTSLogoffSession(IntPtr.Zero, id, true);
-                    try { using var host = Process.GetProcessById((int)st!["pid"]!); host.Kill(); host.WaitForExit(10000); } catch { }
-                    Thread.Sleep(3000);
-                    StartHost(width, height);
-                    deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
-                    silentSince = null;
+                    throw new InvalidOperationException("Evaluation stopped: agent did not connect; existing session and host were preserved.");
                 }
             }
             else silentSince = null;
@@ -162,8 +201,12 @@ static class Desktop
 
     static void StartHost(int width, int height)
     {
+        if (Common.WTSGetChildSessionId(out var existing) && existing != uint.MaxValue)
+            throw new InvalidOperationException("A child session already exists; evaluation will not attach to or replace it.");
         var exe = Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe");
-        try { File.Delete(Common.StatePath); } catch { }
+        // Do not start a host if its predecessor's state cannot be removed: the
+        // caller would read that stale failure and abandon the newly started host.
+        File.Delete(Common.StatePath);
         // Started through a short-lived cmd so the host is not our child: a client that kills its MCP
         // server's process tree must not take the desktop down. Shell-execute keeps it from inheriting
         // our stdio handles, which an MCP client would otherwise wait on.
@@ -194,6 +237,6 @@ static class Desktop
         }
         // The agent is gone but its session may still be there with apps running in it.
         else if (Common.WTSGetChildSessionId(out var id) && id != uint.MaxValue)
-            Common.WTSLogoffSession(IntPtr.Zero, id, false);
+            throw new InvalidOperationException("Agent unavailable; existing child session was preserved.");
     }
 }

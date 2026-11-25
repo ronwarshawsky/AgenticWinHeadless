@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>BgDesk</RootNamespace>
+    <ApplicationIcon>..\Shared\bgdesk.ico</ApplicationIcon>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>..\..\dist\</OutputPath>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

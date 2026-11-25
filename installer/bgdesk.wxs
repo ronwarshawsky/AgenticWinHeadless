@@ -1,0 +1,67 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Background Computer Use" Manufacturer="Background Computer Use contributors" Version="$(var.Version)"
+           UpgradeCode="6D3B350E-0104-4A69-8065-8C3466C09139" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Background Computer Use is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(sys.SOURCEFILEDIR)..\src\Shared\bgdesk.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\Background Computer Use\Installer" Name="InstallDir" Type="raw" />
+    </Property>
+    <UI>
+      <TextStyle Id="AppFont" FaceName="Segoe UI" Size="9" />
+      <Property Id="DefaultUIFont" Value="AppFont" />
+      <Property Id="ErrorDialog" Value="InstallError" />
+      <Dialog Id="InstallError" Width="270" Height="105" Title="Background Computer Use Setup" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="15" Y="15" Width="240" Height="55" TabSkip="no" NoPrefix="yes" Text="Installation error" />
+        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Yes"><Publish Event="EndDialog" Value="ErrorYes" /></Control>
+        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="No"><Publish Event="EndDialog" Value="ErrorNo" /></Control>
+        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="OK"><Publish Event="EndDialog" Value="ErrorOk" /></Control>
+        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Cancel"><Publish Event="EndDialog" Value="ErrorCancel" /></Control>
+        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Abort"><Publish Event="EndDialog" Value="ErrorAbort" /></Control>
+        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Retry"><Publish Event="EndDialog" Value="ErrorRetry" /></Control>
+        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Ignore"><Publish Event="EndDialog" Value="ErrorIgnore" /></Control>
+      </Dialog>
+      <Dialog Id="Welcome" Width="370" Height="140" Title="Background Computer Use Setup">
+        <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="60" Text="Install Background Computer Use for your Windows account. Existing background sessions are not stopped by setup." />
+        <Control Id="Install" Type="PushButton" X="214" Y="105" Width="65" Height="20" Default="yes" Text="Install"><Publish Event="EndDialog" Value="Return" /></Control>
+        <Control Id="Cancel" Type="PushButton" X="285" Y="105" Width="65" Height="20" Cancel="yes" Text="Cancel"><Publish Event="EndDialog" Value="Exit" /></Control>
+      </Dialog>
+      <Dialog Id="Progress" Width="370" Height="115" Title="Background Computer Use Setup" Modeless="yes">
+        <Control Id="Heading" Type="Text" X="20" Y="20" Width="330" Height="20" TabSkip="no" Text="Installing Background Computer Use..." />
+        <Control Id="Bar" Type="ProgressBar" X="20" Y="55" Width="330" Height="15"><Subscribe Event="SetProgress" Attribute="Progress" /></Control>
+      </Dialog>
+      <Dialog Id="Success" Width="370" Height="140" Title="Background Computer Use Setup">
+        <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="60" Text="Installation completed. Use the Start menu shortcut to start the background desktop; see the README for MCP setup." />
+        <Control Id="Finish" Type="PushButton" X="285" Y="105" Width="65" Height="20" Default="yes" Cancel="yes" Text="Finish"><Publish Event="EndDialog" Value="Return" /></Control>
+      </Dialog>
+      <Dialog Id="Failure" Width="370" Height="140" Title="Background Computer Use Setup">
+        <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="45" Text="Setup could not be completed." />
+        <Control Id="Finish" Type="PushButton" X="285" Y="105" Width="65" Height="20" Default="yes" Cancel="yes" Text="Finish"><Publish Event="EndDialog" Value="Exit" /></Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="Failure" OnExit="error" />
+        <Show Dialog="Welcome" After="CostFinalize" Condition="NOT Installed" />
+        <Show Dialog="Progress" Before="ExecuteAction" Condition="NOT Installed" />
+        <Show Dialog="Success" OnExit="success" Condition="NOT Installed" />
+      </InstallUISequence>
+    </UI>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Background Computer Use">
+          <Component Id="Application" Guid="D4D1BC99-3B48-4222-BFC4-58E051395115">
+            <File Id="BgdeskExe" Name="bgdesk.exe" Source="$(var.CliPath)" />
+            <File Id="BgdeskHostExe" Name="bgdeskw.exe" Source="$(var.HostPath)" />
+            <File Id="License" Name="LICENSE.txt" Source="$(sys.SOURCEFILEDIR)..\LICENSE" />
+            <Shortcut Id="StartShortcut" Directory="AppMenu" Name="Background Computer Use" Target="[#BgdeskExe]" Arguments="up" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+            <RemoveFolder Id="RemoveMenu" Directory="AppMenu" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Background Computer Use\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\Background Computer Use\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder"><Directory Id="AppMenu" Name="Background Computer Use" /></StandardDirectory>
+    <Feature Id="Main" Title="Background Computer Use"><ComponentRef Id="Application" /></Feature>
+  </Package>
+</Wix>

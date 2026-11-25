@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.10.0-preview-24080-01" />
+    <PackageReference Include="MSTest.TestAdapter" Version="3.1.1" />
+    <PackageReference Include="MSTest.TestFramework" Version="3.1.1" />
+    <None Include="fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="fixture.cmd" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="inspect-view.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="start-terminal.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="window-stream.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="window-view.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="window-native-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="start-browser-source.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\..\src\bgdesk\ConsoleRelay.cs" Link="ConsoleRelay.cs" />
+  </ItemGroup>
+</Project>

@@ -15,6 +15,18 @@ static class Program
 
         switch (args.FirstOrDefault())
         {
+            case "window-source" when args.Length == 5:
+                return WindowSource.Run(args[1], args[2], args[3], args[4]);
+            case "window-source-browser" when args.Length == 5:
+                return WindowSource.Run(args[1], args[2], args[3], args[4], browser: true);
+            case "browser-lease-watch" when args.Length == 1:
+                return BrowserWindowLease.Watch();
+            case "window-view" when args.Length == 4:
+                return WindowView.Run(args[1], args[2], args[3]);
+            case "console-view" when args.Length == 4:
+                return ConsoleView.Run(args[1], args[2], args[3], null);
+            case "console-view" when args.Length == 5:
+                return ConsoleView.Run(args[1], args[2], args[3], args[4]);
             case "host":
                 var width = args.Length > 1 ? int.Parse(args[1]) : 1440;
                 var height = args.Length > 2 ? int.Parse(args[2]) : 900;
