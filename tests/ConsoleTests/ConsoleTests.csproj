@@ -18,5 +18,8 @@
     <None Include="window-native-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="start-browser-source.ps1" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\src\bgdesk\ConsoleRelay.cs" Link="ConsoleRelay.cs" />
+    <Compile Include="..\..\src\bgdesk\ChildSessionRecovery.cs" Link="ChildSessionRecovery.cs" />
+    <Compile Include="..\..\src\Shared\Common.cs" Link="Common.cs" />
+    <Compile Include="..\..\src\Shared\DesktopLifecycle.cs" Link="DesktopLifecycle.cs" />
   </ItemGroup>
 </Project>

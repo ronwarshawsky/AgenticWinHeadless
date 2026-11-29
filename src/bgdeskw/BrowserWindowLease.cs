@@ -14,7 +14,7 @@ internal sealed class BrowserWindowLease : IDisposable
     readonly long _tabId, _windowId;
     readonly string _url;
     readonly string _lease = Guid.NewGuid().ToString("N");
-    bool _selectionAttempted;
+    bool _attachmentAttempted;
     Process? _watcher;
 
     internal BrowserWindowLease(JsonObject args, IntPtr target, int targetPid)
@@ -58,7 +58,7 @@ internal sealed class BrowserWindowLease : IDisposable
         if (matches.Count != 1 || matches[0] != target) throw new InvalidOperationException("Browser window mapping is ambiguous or changed");
     }
 
-    internal void Select()
+    internal void Attach()
     {
         using var self = Process.GetCurrentProcess();
         var executable = Environment.ProcessPath ?? throw new IOException("Cannot start browser selection recovery");
@@ -75,22 +75,59 @@ internal sealed class BrowserWindowLease : IDisposable
             _watcher = watcher;
         }
         catch { watcher.Dispose(); throw; }
-        _selectionAttempted = true;
-        Call(new JsonObject { ["operation"] = "select_without_focus", ["tab_id"] = _tabId, ["window_id"] = _windowId, ["url"] = _url, ["lease"] = _lease });
+        _attachmentAttempted = true;
+        Call(new JsonObject { ["operation"] = "debug_open", ["tab_id"] = _tabId, ["window_id"] = _windowId, ["url"] = _url, ["lease"] = _lease });
     }
 
-    internal string Check()
+    internal sealed record BrowserState(string Url, bool Active);
+
+    internal BrowserState Check()
     {
         if (_watcher is null || _watcher.HasExited) throw new IOException("Browser selection recovery stopped");
-        var response = Call(new JsonObject { ["operation"] = "check_without_focus", ["window_id"] = _windowId, ["lease"] = _lease });
-        return (string?)response["url"] ?? throw new IOException("Browser tab URL is unavailable");
+        var response = Call(new JsonObject { ["operation"] = "debug_check", ["window_id"] = _windowId, ["lease"] = _lease });
+        return new BrowserState((string?)response["url"] ?? throw new IOException("Browser tab URL is unavailable"), (bool?)response["active"] == true);
+    }
+
+    internal sealed record Frame(string Id, string Url, string Png, double Width, double Height);
+
+    internal Frame Capture()
+    {
+        var response = Call(new JsonObject { ["operation"] = "debug_capture", ["window_id"] = _windowId, ["lease"] = _lease });
+        var id = (string?)response["capture_id"] ?? throw new IOException("Browser capture identity unavailable");
+        var url = (string?)response["url"] ?? throw new IOException("Browser capture URL unavailable");
+        var width = (double?)response["width"] ?? 0;
+        var height = (double?)response["height"] ?? 0;
+        var length = (int?)response["length"] ?? 0;
+        var part = (string?)response["chunk"] ?? throw new IOException("Browser capture data unavailable");
+        if (length is <= 0 or > 24 * 1024 * 1024 || part.Length == 0 || part.Length > length ||
+            !double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+            throw new IOException("Invalid browser capture metadata");
+        var data = new StringBuilder(length).Append(part);
+        while (data.Length < length)
+        {
+            var next = Call(new JsonObject { ["operation"] = "debug_chunk", ["window_id"] = _windowId,
+                ["lease"] = _lease, ["capture_id"] = id, ["offset"] = data.Length });
+            part = (string?)next["chunk"] ?? throw new IOException("Browser capture chunk unavailable");
+            if (part.Length == 0 || part.Length > length - data.Length) throw new IOException("Invalid browser capture chunk");
+            data.Append(part);
+        }
+        return new Frame(id, url, data.ToString(), width, height);
+    }
+
+    internal void Act(JsonObject request, string captureId)
+    {
+        request["operation"] = "debug_action";
+        request["window_id"] = _windowId;
+        request["lease"] = _lease;
+        request["capture_id"] = captureId;
+        Call(request);
     }
 
     public void Dispose()
     {
-        if (!_selectionAttempted) return;
-        _selectionAttempted = false;
-        try { Call(new JsonObject { ["operation"] = "restore_without_focus", ["window_id"] = _windowId, ["lease"] = _lease }); }
+        if (!_attachmentAttempted) return;
+        _attachmentAttempted = false;
+        try { Call(new JsonObject { ["operation"] = "debug_close", ["window_id"] = _windowId, ["lease"] = _lease }); }
         catch (Exception error) when (error is IOException or SocketException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
         finally { _watcher?.Dispose(); _watcher = null; }
     }
@@ -112,7 +149,7 @@ internal sealed class BrowserWindowLease : IDisposable
             _ = parent.Handle; // Hold an identity-stable process handle before selection can begin.
             Console.Out.WriteLine("ready"); Console.Out.Flush();
             parent.WaitForExit();
-            try { Call(hostPid, new JsonObject { ["operation"] = "restore_without_focus", ["window_id"] = windowId, ["lease"] = lease }); }
+            try { Call(hostPid, new JsonObject { ["operation"] = "debug_close", ["window_id"] = windowId, ["lease"] = lease }); }
             catch (Exception error) when (error is IOException or SocketException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
             return 0;
         }
@@ -140,7 +177,7 @@ internal sealed class BrowserWindowLease : IDisposable
         if (payload.Length > 1_048_576) throw new IOException("Browser bridge request is too large");
         using var client = new TcpClient();
         client.ConnectAsync(IPAddress.Loopback, port).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
-        using var stream = client.GetStream(); stream.ReadTimeout = 5000; stream.WriteTimeout = 2000;
+        using var stream = client.GetStream(); stream.ReadTimeout = 15000; stream.WriteTimeout = 2000;
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         writer.Write(payload.Length); writer.Write(payload); writer.Flush();

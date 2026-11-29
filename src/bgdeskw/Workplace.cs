@@ -375,10 +375,9 @@ static class Workplace
     {
         var key = Key(q);
         var viewer = (string?)q["viewer"] ?? "";
-        var layer = Existing(q);
-        if (layer.Controller != "user" || layer.ControlBy != viewer) throw new InvalidOperationException("not in control of this layer");
-        Layers.TouchControl(key);
-
+        var layer = Layers.BeginUserAction(key, viewer);
+        try
+        {
         var call = new JsonObject { ["layer"] = key };
         int Int(string name) => (int?)q[name] ?? throw new ArgumentException(name + " is required");
         string Button() => (string?)q["button"] is "right" or "middle" ? (string)q["button"]! : "left";
@@ -424,6 +423,8 @@ static class Workplace
         Layers.UserTurn = true;
         try { return Layers.Track(key, null, (string)call["op"]!, summary, () => Agent.HandleCore(call), user: true); }
         finally { Layers.UserTurn = false; }
+        }
+        finally { Layers.FinishUserAction(layer); }
     }
 
     // ---- a small picture after each action, for the page's timeline ----

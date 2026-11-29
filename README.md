@@ -1,10 +1,9 @@
 # Background Computer Use for Windows (BgDesk)
 
-> **Development snapshot:** This fork contains work in progress based on BgDesk
-> 2.0.0. Browser-window handoff, viewer zoom, and close/reopen behavior are not
-> validated for production; cross-session Chrome handoff tests currently fail.
-> Browser handoff requires the separate Notepad Manager browser bridge. The
-> installer below targets the original upstream release, not this fork.
+> **Development snapshot:** This fork contains work in progress based on BgDesk 2.0.0.
+> Browser-window handoff, viewer changes, and automatic idle shutdown are not fully validated for production.
+> The idle-shutdown path has not yet been verified end to end with all older MCP clients disconnected.
+> The upstream installation commands below install the original upstream release, not this fork.
 
 Background computer use for coding agents on Windows: the agent works on a hidden desktop of its own while you keep using your PC.
 
@@ -105,6 +104,7 @@ The background desktop is one large screen (6360x3228) divided into twelve areas
 - The windows of a layer stay inside it. A window that a program opens elsewhere is moved in, one that is too large is made to fit, a maximized window fills the layer, and a minimized one is restored (a layer has no taskbar to bring it back from). A window belongs to the layer whose agent started its program; one made by another process for that start (a folder window, a Store app, a copy of the program that was already running) is claimed by the starting layer.
 - All layers are on screen at the same time, so a picture is always taken straight from the screen and shows exactly what is there.
 - A layer is removed, and everything started on it is closed, when its agent disconnects or calls `desktop_stop`. This also happens if the agent is killed.
+- After ten minutes with no layers, BgDesk stops its host and disconnects the child session while preserving its applications. The next desktop request reconnects it. Set `BGDESK_IDLE_TIMEOUT_MINUTES` in the MCP client's environment to change the timeout, or set it to `0` to disable it. Automatic shutdown waits for MCP processes from older versions to exit, so that those clients are not stranded. A disconnected session and its agent continue to consume some memory.
 - Each layer has its own clipboard: text, rich text, HTML, copied files and images.
 - Up to 12 layers at a time.
 

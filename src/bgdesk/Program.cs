@@ -54,21 +54,27 @@ static class Program
                     Desktop.Down();
                     return 0;
                 case "shot" when args.Length > 1:
-                    Desktop.EnsureUp();
-                    using (var c = new AgentClient())
+                    var shotGate = DesktopLifecycle.Enter();
+                    try
                     {
+                        Desktop.EnsureUp();
+                        using var c = new AgentClient();
                         var r = Check(c.Call(new JsonObject { ["op"] = "screenshot" }));
                         File.WriteAllBytes(args[1], Convert.FromBase64String((string)r["png"]!));
                         Console.WriteLine($"{r["width"]}x{r["height"]} -> {args[1]}");
                     }
+                    finally { DesktopLifecycle.Leave(shotGate); }
                     return 0;
                 case "call" when args.Length > 1:
-                    using (var c = new AgentClient())
+                    var callGate = DesktopLifecycle.Enter();
+                    try
                     {
+                        using var c = new AgentClient();
                         var q = args.Length > 2 ? (JsonObject)JsonNode.Parse(args[2])! : new JsonObject();
                         q["op"] = args[1];
                         Console.WriteLine(c.Call(q).ToJsonString());
                     }
+                    finally { DesktopLifecycle.Leave(callGate); }
                     return 0;
                 default:
                     Console.Error.WriteLine("usage: bgdesk mcp | install <agent> | uninstall <agent> | up [w h] | down | workplace [--print|--app] | status | shot <file.png> | call <op> [json] | enable | disable");
@@ -161,6 +167,13 @@ static class Desktop
 
     public static void EnsureUp(int width = 0, int height = 0, int timeoutSec = 120)
     {
+        var lifecycleGate = DesktopLifecycle.Enter();
+        try { EnsureUpCore(width, height, timeoutSec); }
+        finally { DesktopLifecycle.Leave(lifecycleGate); }
+    }
+
+    static void EnsureUpCore(int width, int height, int timeoutSec)
+    {
         if (Ready()) return;
         if (width <= 0 || height <= 0) (width, height) = (Common.CanvasWidth, Common.CanvasHeight);
 
@@ -202,7 +215,7 @@ static class Desktop
     static void StartHost(int width, int height)
     {
         if (Common.WTSGetChildSessionId(out var existing) && existing != uint.MaxValue)
-            throw new InvalidOperationException("A child session already exists; evaluation will not attach to or replace it.");
+            ChildSessionRecovery.EnsureSafe(existing);
         var exe = Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe");
         // Do not start a host if its predecessor's state cannot be removed: the
         // caller would read that stale failure and abandon the newly started host.

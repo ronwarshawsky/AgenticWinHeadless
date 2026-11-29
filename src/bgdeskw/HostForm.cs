@@ -52,11 +52,17 @@ public sealed class HostForm : Form, IMsTscAxEvents
     IntPtr _mouseHook;
     (string user, string password)? _unsaved;
     string? _previousLogonScript;
+    readonly System.Windows.Forms.Timer _idleTimer = new() { Interval = 5000 };
+    readonly TimeSpan _idleTimeout = DesktopLifecycle.IdleTimeout(Environment.GetEnvironmentVariable("BGDESK_IDLE_TIMEOUT_MINUTES"));
+    readonly IdleDeadline _idleDeadline;
+    bool _checkingIdle;
+    Mutex? _shutdownGate;
 
     public HostForm(int width, int height)
     {
         _width = width;
         _height = height;
+        _idleDeadline = new IdleDeadline(_idleTimeout);
         Text = "BgDesk";
         FormBorderStyle = FormBorderStyle.Sizable;
         // The live RDP control is kept off-screen when the view is closed. A
@@ -88,6 +94,43 @@ public sealed class HostForm : Form, IMsTscAxEvents
         _tray.Visible = true;
         SetPeek(false);
         WebHub.Start();
+        if (_idleTimeout > TimeSpan.Zero)
+        {
+            _idleTimer.Tick += CheckIdle;
+            _idleTimer.Start();
+        }
+    }
+
+    async void CheckIdle(object? sender, EventArgs e)
+    {
+        if (_checkingIdle) return;
+        if (_closing || !_loggedIn || _peek) { _idleDeadline.Reset(); return; }
+        _checkingIdle = true;
+        try
+        {
+            if (!Common.WTSGetChildSessionId(out var id) || id == uint.MaxValue) { _idleDeadline.Reset(); return; }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            if (!await DesktopLifecycle.EmptyDesktopAsync((int)id, timeout.Token)) { _idleDeadline.Reset(); return; }
+            if (!_idleDeadline.ObserveEmpty(Environment.TickCount64) || DesktopLifecycle.HasLegacyClients()) return;
+            var gate = DesktopLifecycle.TryEnter();
+            if (gate is null) return;
+            var shutdown = false;
+            try
+            {
+                if (_closing || _peek || DesktopLifecycle.HasLegacyClients()) return;
+                using var recheck = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                if (!DesktopLifecycle.EmptyDesktopAsync((int)id, recheck.Token).GetAwaiter().GetResult()) { _idleDeadline.Reset(); return; }
+                // Keep the mutex owned by the UI thread until process exit. A waiting client then
+                // sees an abandoned mutex only after this host has actually stopped.
+                Common.WriteState("stopped", "Idle timeout", _width, _height);
+                Quit();
+                _shutdownGate = gate;
+                shutdown = true;
+            }
+            finally { if (!shutdown) DesktopLifecycle.Leave(gate); }
+        }
+        catch { _idleDeadline.Reset(); } // An unknown session or an unresponsive agent is never treated as idle.
+        finally { _checkingIdle = false; }
     }
 
     static void OpenWorkplace()

@@ -13,6 +13,38 @@ namespace BgDesk.Tests;
 public class BgDeskConsoleEndToEndTests
 {
     [TestMethod, Timeout(30000)]
+    public async Task TwoClientsRetainIndependentLayersAcrossStop()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        Process Start() => Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        using var first = Start();
+        using var second = Start();
+        try
+        {
+            foreach (var client in new[] { first, second })
+                await Request(client, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
+                    ["clientInfo"] = new JsonObject { ["name"] = "idle-lifecycle-e2e", ["version"] = "1" } });
+            var calls = await Task.WhenAll(Tool(first, 2, "list_windows", new JsonObject()), Tool(second, 2, "list_windows", new JsonObject()));
+            Assert.IsTrue(calls.All(result => (bool?)result["isError"] == false));
+            var stopped = await Tool(first, 3, "desktop_stop", new JsonObject());
+            Assert.AreEqual(false, (bool?)stopped["isError"]);
+            var remaining = await Tool(second, 3, "list_windows", new JsonObject());
+            Assert.AreEqual(false, (bool?)remaining["isError"]);
+            await Tool(second, 4, "desktop_stop", new JsonObject());
+        }
+        finally
+        {
+            foreach (var client in new[] { first, second })
+            {
+                client.StandardInput.Close();
+                try { await client.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (TimeoutException) { client.Kill(); await client.WaitForExitAsync(); }
+            }
+        }
+    }
+
+    [TestMethod, Timeout(30000)]
     public async Task UnverifiedBrowserCaptureIsRejectedWithoutChangingSource()
     {
         var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");

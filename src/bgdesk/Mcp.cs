@@ -79,6 +79,7 @@ static class Mcp
 
     public static void Run()
     {
+        using var idleAware = DesktopLifecycle.RegisterClient();
         var stdout = Console.Out;
         while (Console.In.ReadLine() is { } line)
         {
@@ -151,6 +152,7 @@ static class Mcp
                 using var self = System.Diagnostics.Process.GetCurrentProcess();
                 if (target.HasExited || target.SessionId != self.SessionId) throw new InvalidOperationException("Window must be in the BgDesk host session");
                 var browser = target.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || target.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase);
+                #if !BGDESK_BROWSER_EXPERIMENT
                 if (browser)
                 {
                     // PrintWindow can return success while Chromium is still displaying a stale or blank
@@ -158,13 +160,20 @@ static class Mcp
                     // post input until a capture path has been validated against the selected tab.
                     throw new InvalidOperationException("Browser window handoff is unavailable: the captured page cannot yet be verified against the selected tab.");
                 }
+                #endif
                 var start = target.StartTime.ToUniversalTime().Ticks;
                 var source = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
                 windowSource = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe"))
                 {
-                    UseShellExecute = false, CreateNoWindow = true,
-                    ArgumentList = { "window-source", pid.ToString(), start.ToString(), hwnd.ToString(), source },
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = browser,
+                    ArgumentList = { browser ? "window-source-browser" : "window-source", pid.ToString(), start.ToString(), hwnd.ToString(), source },
                 }) ?? throw new IOException("Could not start window helper");
+                if (browser)
+                {
+                    windowSource.StandardInput.WriteLine(new JsonObject { ["host_pid"] = (int?)q["browser_host_pid"],
+                        ["tab_id"] = (long?)q["tab_id"], ["window_id"] = (long?)q["window_id"], ["url"] = (string?)q["url"] }.ToJsonString());
+                    windowSource.StandardInput.Close();
+                }
                 q["source"] = source;
             }
             // Each MCP server process is one agent and works on its own layer, which the agent side
@@ -173,6 +182,20 @@ static class Mcp
             q["owner"] = name != "desktop_stop";
             // The workplace page names each layer after the program that is using it.
             if (!string.IsNullOrWhiteSpace(ClientName)) q["agent"] = ClientName;
+            // Reserve a layer while the lifecycle gate is held; then independent layers can run concurrently.
+            var lifecycleGate = DesktopLifecycle.Enter();
+            try
+            {
+                Desktop.EnsureUp();
+                if (name != "desktop_stop")
+                    Program.Check(Client.Call(new JsonObject { ["op"] = "windows", ["layer"] = LayerKey, ["owner"] = true }));
+                else
+                {
+                    Program.Check(Client.Call(q));
+                    return Text("layer closed");
+                }
+            }
+            finally { DesktopLifecycle.Leave(lifecycleGate); }
             var response = Client.Call(q);
             if (name == "open_console_view" && response["attach_error"] is not null)
             {

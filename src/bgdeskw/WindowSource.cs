@@ -36,9 +36,12 @@ internal static class WindowSource
                 catch (Exception error) { browserError = error.Message; }
             }
             using var browserLease = lease;
-            var browserSelected = false;
+            var browserAttached = false;
+            BrowserWindowLease.Frame? browserFrame = null;
+            var browserWidth = 0;
+            var browserHeight = 0;
+            var browserClicked = false;
             IntPtr lastTarget = IntPtr.Zero;
-            string? lastFrameUrl = null;
             while (input.ReadLine() is { } line)
             {
                 try
@@ -46,13 +49,48 @@ internal static class WindowSource
                     var request = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Invalid request");
                     Validate(target, start, top);
                     if (browserError is not null) throw new IOException(browserError);
-                    string? currentUrl = null;
                     if (browserLease is not null)
                     {
-                        if (!browserSelected) { browserLease.Select(); browserSelected = true; }
-                        currentUrl = browserLease.Check();
-                        if ((string?)request["op"] != "frame" && currentUrl != lastFrameUrl)
+                        if (!browserAttached) { browserLease.Attach(); browserAttached = true; }
+                        var state = browserLease.Check();
+                        var operation = (string?)request["op"];
+                        if (operation == "frame")
+                        {
+                            var captured = browserLease.Capture();
+                            if (captured.Url != state.Url || browserLease.Check().Url != captured.Url)
+                                throw new IOException("The browser page changed during capture");
+                            var bytes = Convert.FromBase64String(captured.Png);
+                            if (bytes.Length > 20_000_000) throw new IOException("Browser capture is too large");
+                            using var sourceImage = new MemoryStream(bytes);
+                            using var image = Image.FromStream(sourceImage);
+                            if (image.Width <= 0 || image.Height <= 0 || image.Width > 10000 || image.Height > 10000 || (long)image.Width * image.Height > 16_000_000)
+                                throw new IOException("Invalid browser capture dimensions");
+                            if (browserFrame?.Url != captured.Url) browserClicked = false;
+                            browserFrame = captured; browserWidth = image.Width; browserHeight = image.Height;
+                            output.WriteLine(new JsonObject { ["png"] = captured.Png, ["width"] = browserWidth, ["height"] = browserHeight }.ToJsonString());
+                            continue;
+                        }
+                        if (browserFrame is null || state.Url != browserFrame.Url)
                             throw new InvalidOperationException("The browser page changed; wait for the refreshed view and click the page again");
+                        if (GetForegroundWindow() == top)
+                            throw new InvalidOperationException("The source browser is in use on the main desktop; move focus elsewhere before background input");
+                        if (operation is not ("click" or "scroll" or "text" or "key" or "chord")) throw new ArgumentException("Unsupported browser operation");
+                        if ((operation is "text" or "key" or "chord") && !browserClicked)
+                            throw new InvalidOperationException("Click the browser page before typing");
+                        var action = (JsonObject)request.DeepClone();
+                        action.Remove("op"); action["kind"] = operation;
+                        if (operation is "click" or "scroll")
+                        {
+                            var x = (int?)request["x"] ?? throw new ArgumentException("Missing x");
+                            var y = (int?)request["y"] ?? throw new ArgumentException("Missing y");
+                            if (x < 0 || y < 0 || x >= browserWidth || y >= browserHeight) throw new ArgumentException("Point is outside the captured page");
+                            action["x"] = x * browserFrame.Width / browserWidth;
+                            action["y"] = y * browserFrame.Height / browserHeight;
+                        }
+                        browserLease.Act(action, browserFrame.Id);
+                        if (operation == "click") browserClicked = true;
+                        output.WriteLine(new JsonObject { ["posted"] = true }.ToJsonString());
+                        continue;
                     }
                     JsonObject reply;
                     switch ((string?)request["op"])
@@ -73,10 +111,6 @@ internal static class WindowSource
                             if (frame.Length > 20_000_000) throw new IOException("Window capture is too large");
                             Validate(target, start, top);
                             if (Bounds(top) != bounds) throw new IOException("Window dimensions changed while capturing");
-                            if (browserLease is not null && browserLease.Check() != currentUrl)
-                                throw new IOException("The browser page changed during capture");
-                            if (browserLease is not null && currentUrl != lastFrameUrl) lastTarget = IntPtr.Zero;
-                            lastFrameUrl = currentUrl;
                             reply = new JsonObject { ["png"] = Convert.ToBase64String(frame), ["width"] = bounds.Width, ["height"] = bounds.Height };
                             break;
                         }
