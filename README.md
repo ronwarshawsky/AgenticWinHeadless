@@ -4,6 +4,20 @@ AgenticWinHeadless is independently maintained software derived from [Background
 
 An MCP server and CLI for background Windows computer use, desktop app testing, and GUI automation with Codex, Claude Code, and other AI agents. Agents can capture screenshots and use mouse and keyboard input in shared background work areas.
 
+## What this version adds for you
+
+AgenticWinHeadless builds on the original BgDesk desktop and its support for multiple agents. This fork focuses on working with applications you already have open, recovering from interruptions, and making problems easier to diagnose:
+
+- **Work with an existing application.** In supported cases, an agent can use a background view of a selected window that is already open on your regular desktop. It can also inspect a running console without typing into it. The application stays in its original Windows session; a handed-off window may move off-screen until it is returned.
+- **Use an existing browser session.** With the AgenticWinHeadless extension connected, an agent can select an existing Chrome or Edge tab instead of starting with a fresh browser profile. This can preserve an existing login. Browser handoff is a preview feature and requires setup; supported sites and interactions still need verification.
+- **Recover with clearer safeguards.** Like BgDesk, the desktop can reconnect to an existing child session after the host stops. This fork reports an unavailable agent instead of automatically signing out that session. Recovery still depends on Windows and the state of the session.
+- **See what went wrong.** Read-only status, a timed diagnostic probe, and local logs help distinguish a stopped host from an unreachable agent and provide details for troubleshooting startup failures.
+- **Install and guide agents more easily.** A Windows installer packages the application, and an optional bundled skill gives Codex and Claude Code guidance on using the background desktop.
+
+[Download the 0.1.1 preview MSI for Windows x64](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/download/v0.1.1/AgenticWinHeadless-0.1.1-x64.msi) · [Release notes and SHA-256 checksum](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/v0.1.1)
+
+The installer is unsigned, and clean-machine install and upgrade testing are still outstanding. Agents share the same Windows account and files; work areas are not a security boundary.
+
 > **Development snapshot:** This fork contains work in progress based on BgDesk 2.0.0.
 > Browser-window handoff, viewer changes, and automatic idle shutdown are not fully validated for production.
 > The idle-shutdown path has not yet been verified end to end with all older MCP clients disconnected.
@@ -33,7 +47,7 @@ Events include role, PID, Windows session, timestamp, event name and, when avail
 - **Lifecycle cleanup:** Agent disconnect and forced-exit cleanup have been exercised against a real background session to reduce leftover work areas and processes.
 - **Session recovery:** The host attempts to reconnect the existing child session without signing it out or closing its applications, including when Windows denies session-information queries. Automatic idle host shutdown is implemented but still needs end-to-end validation without older MCP clients.
 - **Bundled agent skill:** The MCP server exposes the `bgdesk` skill as a resource and a tool, and can install it explicitly for Codex or Claude Code without overwriting a different existing skill.
-- **Windows installer:** A per-user x64 MSI packages both executables. The experimental, unsigned [development prerelease](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/dev-0.1.0-20261124) was tested for installation, installed CLI/MCP status and uninstallation.
+- **Windows installer:** A per-user x64 MSI packages both executables. The unsigned [0.1.1 preview](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/v0.1.1) is available for download; its clean-machine install, upgrade and uninstall still need validation.
 
 **Current limitations:** Browser and native-window handoff are development features; see the setup and validation notes below. Applications differ in how they handle capture and background input. Changing the actual background-session resolution is not yet implemented. This snapshot is not a production release.
 
@@ -60,7 +74,7 @@ agenticwinheadless install-skill codex
 
 An agent can instead call `get_skill`, read the `skill://bgdesk/SKILL.md` MCP resource, or call `install_bgdesk_skill` with `agent` set to `codex` or `claude-code`. Installation is never performed during MCP startup, and a different existing skill is preserved. Some agent clients need a new session to discover an installed skill; MCP resource discovery support varies by client.
 
-The skill is embedded in the CLI executable, including single-file builds. The existing development MSI predates this feature; build a new package from the updated source to include it.
+The skill is embedded in the CLI executable, including the 0.1.1 preview MSI. The older development MSI predates this feature.
 
 ## Upstream installer (not this fork)
 
