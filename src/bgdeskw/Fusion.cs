@@ -27,8 +27,9 @@ static class Fusion
         var top = Virtual.TopLevelAt(at);
         if (top == IntPtr.Zero) return Outcome.NeedsRealInput;
         var topClass = Virtual.ClassOf(top);
+        var viewer = WindowView.Owns(layer, top);
         // Pop-ups (drop-down lists, menus, bubbles) track the real mouse; only main windows qualify.
-        if (!ClickTops.Contains(topClass) || IsPopup(top)) return Outcome.NeedsRealInput;
+        if ((!ClickTops.Contains(topClass) && !viewer) || IsPopup(top)) return Outcome.NeedsRealInput;
         var target = Virtual.Deepest(top, at);
         if (!Virtual.InClientArea(target, at)) return Outcome.NeedsRealInput;
         if (topClass == Dialog && target != top && !DialogControls.Any(c => Virtual.ClassOf(target).StartsWith(c, StringComparison.OrdinalIgnoreCase)))
@@ -76,7 +77,8 @@ static class Fusion
         // in (a dialog opened, a new window appeared), only real input is sure to reach the right place.
         if (Virtual.TopOfZOrder() != top) return Outcome.NeedsRealInput;
         var topClass = Virtual.ClassOf(top);
-        if (topClass is not (Chromium or Console or Dialog or Explorer)) return Outcome.NeedsRealInput;
+        var viewer = WindowView.Owns(layer, top);
+        if (topClass is not (Chromium or Console or Dialog or Explorer) && !viewer) return Outcome.NeedsRealInput;
         // A window that was in front for a real turn and has been left since is no longer the active one, and a
         // browser then ignores typed characters. Make it active again, as the click that began this work did. This
         // comes before looking for the focus: a program with several windows has one focus for all of them, which
@@ -84,7 +86,7 @@ static class Fusion
         Virtual.Activate(top);
         var focus = Virtual.FocusOf(layer.LastTarget != IntPtr.Zero && IsWindow(layer.LastTarget) ? layer.LastTarget : top);
         var focusClass = Virtual.ClassOf(focus);
-        var known = topClass is Chromium or Console
+        var known = viewer || topClass is Chromium or Console
             || (topClass is Dialog or Explorer && (focusClass.StartsWith("Edit", StringComparison.OrdinalIgnoreCase) || focusClass.StartsWith("RICHEDIT", StringComparison.OrdinalIgnoreCase)));
         if (!known) return Outcome.NeedsRealInput;
         var picture = Virtual.Snapshot(top);
@@ -132,7 +134,7 @@ static class Fusion
         var top = layer.VirtualTop != IntPtr.Zero ? layer.VirtualTop : layer.LastForeground;
         if (top == IntPtr.Zero || !IsWindow(top) || Virtual.TopOfZOrder() != top) return Outcome.NeedsRealInput;
         var topClass = Virtual.ClassOf(top);
-        if (topClass is not (Chromium or Explorer or Console or Dialog)) return Outcome.NeedsRealInput;
+        if (topClass is not (Chromium or Explorer or Console or Dialog) && !WindowView.Owns(layer, top)) return Outcome.NeedsRealInput;
         if (topClass == Console && chords.Any(c => c.Ctrl && c.Vk is 0x43 or 0x03)) return Outcome.NeedsRealInput;
 
         Virtual.Activate(top);

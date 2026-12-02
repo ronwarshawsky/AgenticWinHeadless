@@ -255,7 +255,7 @@
   function onAck(m) {
     const done = waitingAcks.get(m.id);
     if (done) { waitingAcks.delete(m.id); done(m); }
-    if (m.kind === "take" && m.ok && m.taken === false) toast("Another window of this page has control.");
+    if (m.kind === "take" && m.ok && m.taken === false) toast(m.holder === "agent" ? "The agent is finishing an action. Try again." : m.holder === "finishing" ? "The previous control session is finishing. Try again." : "Another window of this page has control.");
     else if (m.ok === false && m.kind === "input" && /not in control/.test(m.error || "")) { youHad.delete(m.layer); toast("You are no longer in control."); }
   }
 
@@ -270,8 +270,8 @@
   el.take.addEventListener("click", async () => {
     const key = focusKey();
     if (!key) return;
-    await ask({ type: "take", layer: key });
-    el.sink.focus({ preventScroll: true });
+    const result = await ask({ type: "take", layer: key });
+    if (result.ok && result.taken) el.sink.focus({ preventScroll: true });
   });
   el.handback.addEventListener("click", async () => {
     const key = focusKey();

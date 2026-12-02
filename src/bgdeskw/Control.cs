@@ -44,6 +44,8 @@ static partial class Layers
         {
             holder = null;
             var layer = Peek(key) ?? throw new KeyNotFoundException("no such layer");
+            if (layer.ActiveAgentActions != 0) { holder = "agent"; return false; }
+            if (layer.PendingControlRelease is not null) { holder = "finishing"; return false; }
             if (layer.Controller == "user" && layer.ControlBy != viewer) { holder = layer.ControlBy; return false; }
             if (layer.Controller != "user")
             {
@@ -69,7 +71,13 @@ static partial class Layers
             if (layer is null || layer.Controller != "user") return false;
             if (viewer is not null && layer.ControlBy != viewer) return false;
             if (reason == "idle" && Environment.TickCount64 - layer.LastUserInput <= ControlIdleMs) return false;
+            if (layer.ActiveUserActions != 0)
+            {
+                if (reason != "idle") layer.PendingControlRelease = (viewer, reason, note);
+                return false;
+            }
             layer.Controller = "agent";
+            layer.PendingControlRelease = null;
             layer.UserTouched = true;
             layer.LastEndReason = reason;
             layer.LastEndAt = Environment.TickCount64;
@@ -96,6 +104,7 @@ static partial class Layers
         lock (ControlLock)
         {
             layer.Controller = "agent";
+            layer.PendingControlRelease = null;
             layer.ControlBy = null;
             layer.ControlEpoch++;
             if (ActiveUserLayer == layer.Key) ActiveUserLayer = null;
@@ -103,12 +112,32 @@ static partial class Layers
         }
     }
 
-    public static void TouchControl(string key)
+    public static Layer BeginUserAction(string key, string viewer)
     {
         lock (ControlLock)
         {
-            if (Peek(key) is { Controller: "user" } layer) { layer.LastUserInput = Environment.TickCount64; ActiveUserLayer = key; }
+            var layer = Peek(key) ?? throw new KeyNotFoundException("no such layer");
+            if (layer.Controller != "user" || layer.ControlBy != viewer || layer.PendingControlRelease is not null)
+                throw new InvalidOperationException("not in control of this layer");
+            layer.ActiveUserActions++;
+            layer.LastUserInput = Environment.TickCount64;
+            ActiveUserLayer = key;
+            return layer;
         }
+    }
+
+    public static void FinishUserAction(Layer layer)
+    {
+        (string? Viewer, string Reason, string? Note)? pending;
+        lock (ControlLock)
+        {
+            if (layer.ActiveUserActions <= 0) throw new InvalidOperationException("User action was not admitted");
+            layer.ActiveUserActions--;
+            layer.LastUserInput = Environment.TickCount64;
+            pending = layer.ActiveUserActions == 0 ? layer.PendingControlRelease : null;
+            Monitor.PulseAll(ControlLock);
+        }
+        if (pending is { } release) ReleaseControl(layer.Key, release.Viewer, release.Reason, release.Note);
     }
 
     /// <summary>
@@ -116,17 +145,17 @@ static partial class Layers
     /// the user has the layer (after waiting a while for it to come back), or the user worked in it since the agent last
     /// looked, so the agent's picture of the screen is out of date.
     /// </summary>
-    public static string? GateAgent(string key)
+    public static string? GateAgent(string key, out Layer? admitted)
     {
-        var layer = Peek(key);
-        if (layer is null) return null;
+        admitted = null;
+        var layer = Get(key);
         lock (ControlLock)
         {
             if (layer.Controller == "user")
             {
                 var until = Environment.TickCount64 + HeldWaitMs;
                 while (layer.Controller == "user" && Peek(key) == layer && Environment.TickCount64 < until) Monitor.Wait(ControlLock, 200);
-                if (Peek(key) != layer) return null;
+                if (Peek(key) != layer) return "Not done: the agent area closed while control was held.";
                 if (layer.Controller == "user")
                     return "Not done: the user is working in this layer right now. You can still take a screenshot to see what they do. Try again later, or call ask_user to wait for them.";
                 layer.UserTouched = false;
@@ -137,14 +166,27 @@ static partial class Layers
                 layer.UserTouched = false;
                 return "Not done: the user worked in this layer since your last picture, so the screen has changed. Take a screenshot, then continue.";
             }
+            layer.ActiveAgentActions++;
+            admitted = layer;
             return null;
+        }
+    }
+
+    public static void FinishAgentAction(Layer layer)
+    {
+        lock (ControlLock)
+        {
+            if (layer.ActiveAgentActions <= 0) throw new InvalidOperationException("Agent action was not admitted");
+            layer.ActiveAgentActions--;
+            Monitor.PulseAll(ControlLock);
         }
     }
 
     /// <summary>The agent looked at the screen: what the user did is no longer news to it.</summary>
     public static void AgentLooked(string key)
     {
-        if (Peek(key) is { } layer && layer.Controller != "user") layer.UserTouched = false;
+        lock (ControlLock)
+            if (Peek(key) is { } layer && layer.Controller != "user") layer.UserTouched = false;
     }
     // ---- asking the user ----
 

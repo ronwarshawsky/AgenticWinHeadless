@@ -14,12 +14,14 @@ static class Containment
 {
     static readonly ConcurrentDictionary<IntPtr, string> Owner = new();
     static readonly ConcurrentDictionary<IntPtr, (long Since, int Moves)> Moves = new();
+    static readonly ConcurrentDictionary<IntPtr, Rectangle> OverlayClips = new();
+    static readonly ConcurrentDictionary<IntPtr, (Point Cursor, Rectangle Frame, string Owner)> TileDrags = new();
     static WinEventProc? _callback;
 
     public static void Start()
     {
         new Thread(Loop) { IsBackground = true, Name = "containment" }.Start();
-        new Thread(SweepSessionStart) { IsBackground = true, Name = "start sweep" }.Start();
+        // Evaluation: do not terminate session startup processes or dismiss their errors.
     }
 
     /// <summary>
@@ -96,10 +98,11 @@ static class Containment
         _callback = OnEvent;
         // Programs that Windows starts at every logon (scheduled tasks) put up consoles on the canvas before
         // anyone works there. They are second copies of things the user already runs; close them.
-        EnumWindows((window, _) => { try { CloseIfStrayConsole(window); } catch { } return true; }, IntPtr.Zero);
+        // Evaluation: do not close startup console windows.
         const uint outOfContext = 0x0000, skipOwnProcess = 0x0002;
         SetWinEventHook(EventShow, EventShow, IntPtr.Zero, _callback, 0, 0, outOfContext | skipOwnProcess);
         SetWinEventHook(EventLocationChange, EventLocationChange, IntPtr.Zero, _callback, 0, 0, outOfContext | skipOwnProcess);
+        SetWinEventHook(EventMoveSizeStart, EventMoveSizeEnd, IntPtr.Zero, _callback, 0, 0, outOfContext | skipOwnProcess);
         SetWinEventHook(EventMinimizeStart, EventMinimizeStart, IntPtr.Zero, _callback, 0, 0, outOfContext | skipOwnProcess);
         SetWinEventHook(EventDestroy, EventDestroy, IntPtr.Zero, _callback, 0, 0, outOfContext | skipOwnProcess);
         while (GetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
@@ -109,13 +112,13 @@ static class Containment
         }
     }
 
-    const uint EventShow = 0x8002, EventLocationChange = 0x800B, EventMinimizeStart = 0x0016, EventDestroy = 0x8001;
+    const uint EventShow = 0x8002, EventLocationChange = 0x800B, EventMoveSizeStart = 0x000A, EventMoveSizeEnd = 0x000B, EventMinimizeStart = 0x0016, EventDestroy = 0x8001;
 
     static void OnEvent(IntPtr hook, uint eventType, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
         if (objectId != 0 || childId != 0 || window == IntPtr.Zero) return;
         // Windows reuses the handle of a window that is gone; what was known about it must not stick to the next one.
-        if (eventType == EventDestroy) { Owner.TryRemove(window, out _); Moves.TryRemove(window, out _); return; }
+        if (eventType == EventDestroy) { Owner.TryRemove(window, out _); Moves.TryRemove(window, out _); OverlayClips.TryRemove(window, out _); TileDrags.TryRemove(window, out _); return; }
         try { Check(window, eventType); } catch { }
     }
 
@@ -129,15 +132,76 @@ static class Containment
         var ex = GetWindowLongPtr(window, -20).ToInt64();
         var captioned = (style & 0x00C00000) == 0x00C00000;
         var owned = GetWindow(window, 4) != IntPtr.Zero;
+        // A job-owned, screen-sized tool overlay may paint and intercept input in other tiles.
+        // Clip its visible region, without moving or resizing it: screen capture overlays use
+        // screen coordinates internally. Never infer ownership from the most recent input.
+        if (!captioned && (ex & 0x80) != 0 && ClipScreenOverlay(window)) return;
         if ((ex & 0x08000000) != 0) return;                                        // never takes the focus: overlays, indicators
         if (!captioned && owned && Virtual.ClassOf(window) != "#32770") return;     // menus, lists, bubbles: they follow their window
         if (!captioned && (ex & 0x80) != 0) return;                                 // title-less tool windows
         if (CloseIfStrayConsole(window)) return;
         if (OwnerOf(window) is not { } key || !Layers.Tiles.TryGetValue(key, out var entry)) return;
 
+        if (eventType == EventMoveSizeStart) { RememberTileDrag(window, entry.Tile, key); return; }
+        if (eventType == EventMoveSizeEnd && FinishTileDrag(window, entry.Tile, key)) return;
+
+
         // There is no taskbar in a tile to bring a minimized window back from.
         if (eventType == EventMinimizeStart || IsIconic(window)) { ShowWindowAsync(window, 4); return; }
         Contain(window, entry.Tile);
+    }
+
+    // A tile-filling window has nowhere to move. If its caption was dragged,
+    // give it room at the end of the native move loop and place it at the drop.
+    static void RememberTileDrag(IntPtr window, Rectangle tile, string owner)
+    {
+        TileDrags.TryRemove(window, out _);
+        var frame = Virtual.FrameOf(window);
+        if (frame.Width < tile.Width - 2 || frame.Height < tile.Height - 2 || !GetCursorPos(out var cursor)) return;
+        var packed = new IntPtr((ushort)cursor.X | ((long)(ushort)cursor.Y << 16));
+        if (SendMessageTimeout(window, 0x0084, IntPtr.Zero, packed, 2, 200, out var hit) != IntPtr.Zero && hit.ToInt64() == 2)
+            TileDrags[window] = (cursor, frame, owner);
+    }
+
+    static bool FinishTileDrag(IntPtr window, Rectangle tile, string owner)
+    {
+        if (!TileDrags.TryRemove(window, out var drag) || drag.Owner != owner || !GetCursorPos(out var cursor) ||
+            Math.Abs(cursor.X - drag.Cursor.X) + Math.Abs(cursor.Y - drag.Cursor.Y) < 4 || !GetWindowRect(window, out var outer)) return false;
+        var frame = Virtual.FrameOf(window);
+        int left = frame.Left - outer.Left, top = frame.Top - outer.Top, right = outer.Right - frame.Right, bottom = outer.Bottom - frame.Bottom;
+        var width = tile.Width * 4 / 5;
+        var height = tile.Height * 4 / 5;
+        var x = Math.Clamp(cursor.X - (int)((drag.Cursor.X - drag.Frame.Left) * (double)width / drag.Frame.Width), tile.Left, tile.Right - width);
+        var y = Math.Clamp(cursor.Y - (drag.Cursor.Y - drag.Frame.Top), tile.Top, tile.Bottom - height);
+        SetWindowPos(window, IntPtr.Zero, x - left, y - top, width + left + right, height + top + bottom, 0x0004 | 0x0010);
+        return true;
+    }
+
+
+    static bool ClipScreenOverlay(IntPtr window)
+    {
+        if (!InAnyJob(window, out var key) || key is null || !Layers.Tiles.TryGetValue(key, out var layer)) return false;
+        if (!GetWindowRect(window, out var outer)) return false;
+        var bounds = Rectangle.FromLTRB(outer.Left, outer.Top, outer.Right, outer.Bottom);
+        var tile = layer.Tile;
+        if (!bounds.Contains(tile) || tile.Contains(bounds)) return false;
+        var clip = new Rectangle(tile.X - bounds.X, tile.Y - bounds.Y, tile.Width, tile.Height);
+        if (OverlayClips.TryGetValue(window, out var previous) && previous == clip) return true;
+
+        // Do not replace a region supplied by the application. Once we own a clip, update it
+        // if the overlay moves. Windows owns the region after SetWindowRgn succeeds.
+        var region = CreateRectRgn(0, 0, 0, 0);
+        if (region == IntPtr.Zero) return true;
+        try
+        {
+            if (!OverlayClips.ContainsKey(window) && GetWindowRgn(window, region) != 0) return true;
+        }
+        finally { DeleteObject(region); }
+        region = CreateRectRgn(clip.Left, clip.Top, clip.Right, clip.Bottom);
+        if (region == IntPtr.Zero) return true;
+        if (SetWindowRgn(window, region, true) == 0) DeleteObject(region);
+        else OverlayClips[window] = clip;
+        return true;
     }
 
     static string? OwnerOf(IntPtr window)
@@ -253,6 +317,12 @@ static class Containment
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window, IntPtr region);
+    [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr window, IntPtr region, bool redraw);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);

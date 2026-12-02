@@ -27,6 +27,11 @@ sealed class Layer
     public string? ControlBy { get; set; }
     /// <summary>Counts every change of controller.</summary>
     public int ControlEpoch { get; set; }
+    /// <summary>Admitted agent actions that have not finished; protected by the control lock.</summary>
+    public int ActiveAgentActions { get; set; }
+    /// <summary>Admitted user input that has not finished; protected by the control lock.</summary>
+    public int ActiveUserActions { get; set; }
+    public (string? Viewer, string Reason, string? Note)? PendingControlRelease { get; set; }
     public long LastUserInput { get; set; }
     /// <summary>The user worked in the layer since the agent last looked at it.</summary>
     public bool UserTouched { get; set; }
@@ -51,6 +56,8 @@ sealed class Layer
     public bool? LastChanged { get; set; }
     // The window that had the keyboard when real input was last used.
     public IntPtr LastForeground { get; set; }
+    /// <summary>Viewer processes launched for this layer, keyed by PID and process start time.</summary>
+    public Dictionary<int, long> WindowViewProcesses { get; } = [];
 
     /// <summary>Where this layer's menu was, when it kept it open too long and another layer's turn closed it.</summary>
     public Rectangle? LostMenu { get; set; }
@@ -837,8 +844,22 @@ static partial class Layers
         // Suspended until it is in the layer's job, so that its children are in the job too.
         if (!CreateProcess(null, commandLine, IntPtr.Zero, IntPtr.Zero, false, CreateSuspended | CreateNewConsole, IntPtr.Zero, cwd, ref si, out var pi))
             throw new InvalidOperationException($"could not start {Path.GetFileName(exe)} (error {Marshal.GetLastWin32Error()})");
-        AssignProcessToJobObject(layer.Job, pi.hProcess);
-        ResumeThread(pi.hThread);
+        if (!AssignProcessToJobObject(layer.Job, pi.hProcess))
+        {
+            int error = Marshal.GetLastWin32Error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            throw new InvalidOperationException($"could not isolate launched process in its job (error {error})");
+        }
+        if (ResumeThread(pi.hThread) == uint.MaxValue)
+        {
+            int error = Marshal.GetLastWin32Error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            throw new InvalidOperationException($"could not resume isolated process (error {error})");
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return pi.dwProcessId;
@@ -919,6 +940,7 @@ static partial class Layers
     static extern bool CreateProcess(string? app, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string? cwd, ref STARTUPINFO startup, out PROCESS_INFORMATION info);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr security, string? name);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll")] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
     [DllImport("kernel32.dll")] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
     [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);

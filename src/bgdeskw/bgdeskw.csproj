@@ -7,11 +7,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>BgDesk</RootNamespace>
+    <ApplicationIcon>..\Shared\bgdesk.ico</ApplicationIcon>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>..\..\dist\</OutputPath>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <Compile Include="..\Shared\*.cs" />
     <EmbeddedResource Include="web\*" LogicalName="web/%(Filename)%(Extension)" />
   </ItemGroup>
