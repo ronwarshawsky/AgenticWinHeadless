@@ -10,16 +10,23 @@ static class Program
 {
     static int Main(string[] args)
     {
+        // A successful read-only status is often polled; avoid initializing file logging for every poll.
+        var loggingStarted = args.FirstOrDefault() != "status" || Diagnostics.DebugRequested();
+        if (loggingStarted) Diagnostics.Start(args.FirstOrDefault() == "mcp" ? "mcp" : "cli");
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.InputEncoding = new UTF8Encoding(false);
         try
         {
+            if (args.Length > 0 && args[0] == BrowserBridge.Origin) return BrowserBridge.Run(args[0]);
             switch (args.FirstOrDefault())
             {
                 case "console-read" when args.Length == 3:
                     return ConsoleRead.Run(args[1], args[2]);
                 case "mcp":
                     Mcp.Run();
+                    return 0;
+                case "install-skill" when args.Length == 2:
+                    Console.WriteLine(Skill.Install(args[1]));
                     return 0;
                 case "install":
                 case "uninstall":
@@ -34,6 +41,8 @@ static class Program
                 case "status":
                     Console.WriteLine(Desktop.Status().ToJsonString());
                     return 0;
+                case "diagnose":
+                    return DiagnosticProbe.Run();
                 case "up":
                     Desktop.EnsureUp(args.Length > 1 ? int.Parse(args[1]) : 0, args.Length > 2 ? int.Parse(args[2]) : 0);
                     Console.WriteLine("agent desktop ready");
@@ -77,13 +86,15 @@ static class Program
                     finally { DesktopLifecycle.Leave(callGate); }
                     return 0;
                 default:
-                    Console.Error.WriteLine("usage: bgdesk mcp | install <agent> | uninstall <agent> | up [w h] | down | workplace [--print|--app] | status | shot <file.png> | call <op> [json] | enable | disable");
+                    Console.Error.WriteLine("usage: agenticwinheadless mcp | install <agent> | uninstall <agent> | install-skill <codex|claude-code> | up [w h] | down | workplace [--print|--app] | status | diagnose | shot <file.png> | call <op> [json] | enable | disable");
                     Console.Error.WriteLine("agents: " + Install.Agents);
                     return 2;
             }
         }
         catch (Exception ex)
         {
+            if (!loggingStarted) Diagnostics.Start("cli");
+            Diagnostics.Failure("command.failed", ex);
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
@@ -120,7 +131,9 @@ static class Desktop
     public static JsonObject Status()
     {
         var enabledKnown = Common.WTSIsChildSessionsEnabled(out var enabled);
+        if (!enabledKnown) Diagnostics.Debug("status.child_enabled.failed", Marshal.GetLastWin32Error());
         var childKnown = Common.WTSGetChildSessionId(out var childSession);
+        if (!childKnown) Diagnostics.Debug("status.child_session.failed", Marshal.GetLastWin32Error());
         var host = Common.ReadState();
         var hostAlive = Common.HostAlive(host);
         JsonObject? agent = null;
@@ -144,12 +157,15 @@ static class Desktop
             agentError = error.Message;
         }
         var reachable = agent is not null;
-        var ready = hostAlive && reachable && (string?)host?["state"] is "logged-in" or "connected";
+        var agentMatches = AgentSession.Matches(childKnown, childSession, agent);
+        var ready = hostAlive && reachable && agentMatches && (string?)host?["state"] is "logged-in" or "connected";
         var detail = ready ? null
             : !enabledKnown ? "Windows child-session availability could not be determined."
             : !enabled ? "Windows child sessions are disabled."
             : !hostAlive ? "The background desktop host is not running."
             : !reachable ? "The background session agent is not reachable."
+            : !childKnown || childSession == uint.MaxValue ? "The current child session could not be determined."
+            : !agentMatches ? "The background agent does not match the current child session."
             : $"The background desktop host reports state '{(string?)host?["state"] ?? "unknown"}'.";
         return new JsonObject
         {
@@ -167,18 +183,31 @@ static class Desktop
 
     public static void EnsureUp(int width = 0, int height = 0, int timeoutSec = 120)
     {
-        var lifecycleGate = DesktopLifecycle.Enter();
-        try { EnsureUpCore(width, height, timeoutSec); }
-        finally { DesktopLifecycle.Leave(lifecycleGate); }
+        var started = Stopwatch.GetTimestamp();
+        string? previousAttempt = null;
+        var starting = false;
+        Diagnostics.Debug("desktop.gate.wait.start");
+        try
+        {
+            var lifecycleGate = DesktopLifecycle.Enter();
+            try { EnsureUpCore(width, height, timeoutSec, ref starting, ref previousAttempt); }
+            finally { DesktopLifecycle.Leave(lifecycleGate); }
+            if (starting) Diagnostics.Info("desktop.ensure.complete", (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+        catch (Exception ex) { Diagnostics.Failure("desktop.ensure.failed", ex); throw; }
+        finally { if (starting) Diagnostics.SetAttempt(previousAttempt); }
     }
 
-    static void EnsureUpCore(int width, int height, int timeoutSec)
+    static void EnsureUpCore(int width, int height, int timeoutSec, ref bool starting, ref string? previousAttempt)
     {
         if (Ready()) return;
+        previousAttempt = Diagnostics.SetAttempt(Guid.NewGuid().ToString("N"));
+        starting = true;
+        Diagnostics.Info("desktop.ensure.start");
         if (width <= 0 || height <= 0) (width, height) = (Common.CanvasWidth, Common.CanvasHeight);
 
         if (!Common.WTSIsChildSessionsEnabled(out var enabled) || !enabled)
-            throw new InvalidOperationException("Windows child sessions are not enabled. Run `bgdesk enable` once from an elevated terminal.");
+            throw new InvalidOperationException("Windows child sessions are not enabled. Run `agenticwinheadless enable` once from an elevated terminal.");
 
         // The agent can outlive its host (the session is then disconnected and has no display), so a reachable
         // agent is not enough. Starting the host again reconnects to the same session with its apps intact.
@@ -214,8 +243,9 @@ static class Desktop
 
     static void StartHost(int width, int height)
     {
-        if (Common.WTSGetChildSessionId(out var existing) && existing != uint.MaxValue)
-            ChildSessionRecovery.EnsureSafe(existing);
+        Diagnostics.Info("host.start.requested");
+        // Reconnect through the host; WTS may deny queries for a child still at sign-in.
+        // Reconnection does not log off the session or close its applications.
         var exe = Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe");
         // Do not start a host if its predecessor's state cannot be removed: the
         // caller would read that stale failure and abandon the newly started host.
@@ -223,17 +253,17 @@ static class Desktop
         // Started through a short-lived cmd so the host is not our child: a client that kills its MCP
         // server's process tree must not take the desktop down. Shell-execute keeps it from inheriting
         // our stdio handles, which an MCP client would otherwise wait on.
-        using var launcher = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c start \"\" \"{exe}\" host {width} {height}")
+        using var launcher = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c start \"\" \"{exe}\" host {width} {height} {Diagnostics.CurrentAttempt}")
         {
             UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
         })!;
         launcher.WaitForExit(10000);
+        Diagnostics.Debug("host.launcher.exited", launcher.HasExited ? 1 : 0);
     }
 
     static bool Ready()
     {
-        var st = Common.ReadState();
-        return Common.HostAlive(st) && (string?)st!["state"] is "logged-in" or "connected" && AgentClient.Reachable();
+        return (bool?)Status()["ready"] == true;
     }
 
     public static void Down()

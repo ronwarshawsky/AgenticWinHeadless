@@ -51,7 +51,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
     readonly MouseHookProc _mouseHookCallback;
     IntPtr _mouseHook;
     (string user, string password)? _unsaved;
-    string? _previousLogonScript;
+    bool _autostartInstalled;
     readonly System.Windows.Forms.Timer _idleTimer = new() { Interval = 5000 };
     readonly TimeSpan _idleTimeout = DesktopLifecycle.IdleTimeout(Environment.GetEnvironmentVariable("BGDESK_IDLE_TIMEOUT_MINUTES"));
     readonly IdleDeadline _idleDeadline;
@@ -129,7 +129,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
             }
             finally { if (!shutdown) DesktopLifecycle.Leave(gate); }
         }
-        catch { _idleDeadline.Reset(); } // An unknown session or an unresponsive agent is never treated as idle.
+        catch (Exception ex) { Diagnostics.Debug("host.idle_check.failed", ex.HResult); _idleDeadline.Reset(); } // An unknown session or an unresponsive agent is never treated as idle.
         finally { _checkingIdle = false; }
     }
 
@@ -225,11 +225,12 @@ public sealed class HostForm : Form, IMsTscAxEvents
         BeginInvoke(() => { if (!_peek && !IsDisposed) SetPeek(false); });
         Common.WriteState("connecting", null, _width, _height);
         try { Connect(); }
-        catch (Exception ex) { Fail("connect: " + ex.Message); }
+        catch (Exception ex) { Diagnostics.Failure("host.connect.failed", ex); Fail("connect: " + ex.Message); }
     }
 
     void Connect()
     {
+        Diagnostics.Info("host.connect.start");
         dynamic rdp = _rdp.Ocx;
         _events = new AxHost.ConnectionPointCookie(_rdp.Ocx, this, typeof(IMsTscAxEvents));
 
@@ -272,19 +273,10 @@ public sealed class HostForm : Form, IMsTscAxEvents
         // userinit runs the logon script as soon as the child session logs on, well before Explorer gets
         // to the Run keys. Both entries are removed again once the agent answers.
         var command = $"\"{Application.ExecutablePath}\" agent";
-        using (var envCheck = Registry.CurrentUser.OpenSubKey(Common.LogonScriptKey))
-        using (var runCheck = Registry.CurrentUser.OpenSubKey(Common.AutostartKey))
-            if ((envCheck?.GetValueNames().Contains(Common.LogonScriptValue) ?? false) ||
-                (runCheck?.GetValueNames().Contains(Common.AutostartValue) ?? false))
-                throw new InvalidOperationException("Existing startup entry found; evaluation will not overwrite it.");
-        using (var key = Registry.CurrentUser.CreateSubKey(Common.LogonScriptKey))
-        {
-            _previousLogonScript = key.GetValue(Common.LogonScriptValue) as string;
-            if (_previousLogonScript == command) _previousLogonScript = null;
-            key.SetValue(Common.LogonScriptValue, command);
-        }
-        using (var key = Registry.CurrentUser.CreateSubKey(Common.AutostartKey))
-            key.SetValue(Common.AutostartValue, command);
+        using (var env = Registry.CurrentUser.CreateSubKey(Common.LogonScriptKey))
+        using (var run = Registry.CurrentUser.CreateSubKey(Common.AutostartKey))
+            StartupEntries.Install(env, run, command);
+        _autostartInstalled = true;
 
         // HKCU is shared with the child session, so its "startup already processed" markers can be written from
         // here before its Explorer starts; the user's startup apps are then not launched a second time.
@@ -301,6 +293,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
         markers.Start();
 
         rdp.Connect();
+        Diagnostics.Debug("host.connect.invoked");
 
         // The agent answering is the proof that the session is up; the autostart entries have then done their job.
         var poll = new System.Windows.Forms.Timer { Interval = 500 };
@@ -326,7 +319,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
 
     static void Try(Action a) { try { a(); } catch { } }
 
-    public void OnConnected() => Common.WriteState("connected", null, _width, _height);
+    public void OnConnected() { Diagnostics.Info("host.connected"); Common.WriteState("connected", null, _width, _height); }
 
     public void OnLoginComplete() => LoggedIn();
 
@@ -338,55 +331,54 @@ public sealed class HostForm : Form, IMsTscAxEvents
     {
         if (_loggedIn) return;
         _loggedIn = true;
+        Diagnostics.Info("host.logged_in");
         // Only a password that actually logged on is kept.
         if (_unsaved is { } c) { Try(() => Cred.Write(c.user, c.password)); _unsaved = null; }
         Common.WriteState("logged-in", null, _width, _height);
     }
     void RemoveAutostart()
     {
+        if (!_autostartInstalled) return;
         var ours = $"\"{Application.ExecutablePath}\" agent";
-        Try(() => { using var key = Registry.CurrentUser.OpenSubKey(Common.AutostartKey, true); if (key?.GetValue(Common.AutostartValue) as string == ours) key.DeleteValue(Common.AutostartValue, false); });
-        Try(() =>
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(Common.LogonScriptKey, true);
-            if (key is null) return;
-            if (key.GetValue(Common.LogonScriptValue) as string != ours) return;
-            if (_previousLogonScript is null) key.DeleteValue(Common.LogonScriptValue, false);
-            else key.SetValue(Common.LogonScriptValue, _previousLogonScript);
-        });
+        Try(() => { using var key = Registry.CurrentUser.OpenSubKey(Common.AutostartKey, true); StartupEntries.RemoveIfOurs(key, Common.AutostartValue, ours); });
+        Try(() => { using var key = Registry.CurrentUser.OpenSubKey(Common.LogonScriptKey, true); StartupEntries.RemoveIfOurs(key, Common.LogonScriptValue, ours); });
     }
 
     public void OnDisconnected(int discReason)
     {
         if (_closing) return;
+        Diagnostics.Info("host.disconnected.reason", discReason);
         string text = "";
         try
         {
             dynamic rdp = _rdp.Ocx;
             int ext = (int)rdp.ExtendedDisconnectReason;
+            Diagnostics.Info("host.disconnected.extended", ext);
             text = $"{(string)rdp.GetErrorDescription((uint)discReason, (uint)ext)} (reason {discReason}, extended {ext})";
         }
         catch { text = $"reason {discReason}"; }
         if (_loggedIn) { Common.WriteState("disconnected", text, _width, _height); Quit(); }
         else
         {
-            // A stored password that no longer works must not be retried forever.
-            if (_unsaved is null) Cred.Delete();
+            // Forget saved credentials only when Remote Desktop actually reports a logon failure.
+            if (_unsaved is null && CredentialFailure.ShouldForgetSaved(discReason)) Cred.Delete();
             Fail(text);
         }
     }
 
-    public void OnFatalError(int errorCode) => Fail($"fatal error {errorCode}");
+    public void OnFatalError(int errorCode) { Diagnostics.Info("host.fatal.code", errorCode); Fail($"fatal error {errorCode}"); }
 
     // A notice from the logon, not necessarily a failure (for example, having to wait for an earlier
     // session to finish logging off). A real failure ends in OnDisconnected.
     public void OnLogonError(int error)
     {
+        Diagnostics.Info("host.logon.notice", error);
         if (!_loggedIn) Common.WriteState("connected", $"logon notice {error}", _width, _height);
     }
 
     void Fail(string detail)
     {
+        Diagnostics.Failure("host.failed");
         Common.WriteState("error", detail, _width, _height);
         Quit();
     }
@@ -407,6 +399,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
     void Quit()
     {
         if (_closing) return;
+        Diagnostics.Info("host.stop");
         _closing = true;
         WebHub.Stop();
         RemoveAutostart();

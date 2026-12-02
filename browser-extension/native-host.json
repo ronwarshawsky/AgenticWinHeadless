@@ -1,0 +1,7 @@
+{
+  "name": "com.agenticwinheadless.browser_bridge",
+  "description": "AgenticWinHeadless browser handoff",
+  "path": "agenticwinheadless.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://ehmpfhahonkcjemabomofmnfecpeimpj/"]
+}

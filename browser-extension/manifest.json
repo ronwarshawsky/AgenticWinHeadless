@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "AgenticWinHeadless Browser Handoff",
+  "version": "0.1.0",
+  "description": "Connect selected browser tabs to AgenticWinHeadless background views.",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMNo9/koYT2qYV90XQQhBi9y1fXFxt1OTAAzy5d7v7/gyuZMoTi5cWtjtd5vVXMvCtZTiAJKw1xrkw41WyaiXeAd8qbWqbFtya3Hwv3OW0f7FHV95zL6IJ+u3PBYDPe604eWyR7b67RSEYOq3hwc//pjaAVM5MdePlosm89FXpneEAMjPfOJvBetk0KWM+AE7XdVfMXsYfxmC3do+P9PWyq+Zjb0ljU4GVC6r+f2BNgEaCx5AwSslwSFt9WLcisSYdXdh1YN2l6w/PYOB+LT9M0cCdoUQAdX8gzaOE8w95nkRRkFk/9guTZz9gRwbSBLrl017FTdKByVzGD9/gjB2QIDAQAB",
+  "permissions": ["tabs", "nativeMessaging", "alarms", "debugger"],
+  "background": { "service_worker": "worker.js" }
+}

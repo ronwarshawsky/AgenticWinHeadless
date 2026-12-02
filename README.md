@@ -1,4 +1,8 @@
-# Background Computer Use for Windows (BgDesk)
+# AgenticWinHeadless
+
+AgenticWinHeadless is independently maintained software derived from [Background Computer Use for Windows (BgDesk)](https://github.com/enwong93-sketch/background-computer-use), originally developed by enwong93-sketch. It builds on upstream revision `c25e1bcb0e2b54a0dbe5d881528a50017daaa65f` and retains the existing MCP action names.
+
+An MCP server and CLI for background Windows computer use, desktop app testing, and GUI automation with Codex, Claude Code, and other AI agents. Agents can capture screenshots and use mouse and keyboard input in shared background work areas.
 
 > **Development snapshot:** This fork contains work in progress based on BgDesk 2.0.0.
 > Browser-window handoff, viewer changes, and automatic idle shutdown are not fully validated for production.
@@ -9,28 +13,56 @@ Background computer use for coding agents on Windows: the agent works on a hidde
 
 Coding agents that drive a GUI on Windows take over the screen you are working on: the pointer moves, focus jumps, and touching the machine breaks the run. BgDesk gives the agent a Windows desktop that you never see. The agent clicks, types and drags there with real input while your monitors, pointer and keyboard stay yours.
 
-Several agents can work at the same time through the same MCP server. The background desktop is one large screen divided into areas that do not overlap, and each agent gets one: its own 1440x900 screen with its own windows. Opening the **agent workplace** (`bgdesk workplace`) in your browser shows every agent's screen live, lets you click one to watch it full size with its timeline, and lets you take it over with your own mouse and keyboard through the same isolated routes the agent uses.
+Several agents can work at the same time through the same MCP server. The background desktop is one large screen divided into areas that do not overlap, and each agent gets one: its own 1440x900 screen with its own windows. Opening the **agent workplace** (`agenticwinheadless workplace`) in your browser shows every agent's screen live, lets you click one to watch it full size with its timeline, and lets you take it over with your own mouse and keyboard through the same isolated routes the agent uses.
 
 It is an MCP server for Codex, Claude Code, Cursor and other MCP clients. It is meant for apps that can only be operated through their GUI. If something has a CLI, an API or its own MCP server, use that instead.
 
-## What's new in this fork
+## Why this fork exists
 
-This development snapshot builds on BgDesk 2.0.0. It adds:
+AgenticWinHeadless develops the upstream background desktop toward observable, recoverable workflows for coding agents. It preserves the upstream MIT license and credits the original BgDesk authors. This development snapshot adds:
 
-- **Session status:** `bgdesk status` and the `desktop_status` MCP tool report the existing host, child session, agent and work areas without starting a session or creating an area.
+- **Session status:** `agenticwinheadless status` and the `desktop_status` MCP tool report the existing host, child session, agent and work areas without starting a session or creating an area.
+- **Diagnostics:** `agenticwinheadless diagnose` runs a status probe in a separate process with a six-second deadline. `statusProbe: responded` means the probe answered; inspect `status.ready` separately. The probe checks the existing status and agent pipe; it does not prove that every host UI thread or application is responsive.
+
+Diagnostic events are written locally as JSON lines to `%LOCALAPPDATA%\BgDesk-Codex\logs\bgdesk-*.jsonl`. Files roll daily or at 5 MiB, retaining at most seven rolling files under normal operation. INFO records lifecycle steps and failures; successful read-only `status` polls do not initialize logging at INFO. To enable additional DEBUG events across newly started BgDesk processes, set the user environment variable `BGDESK_LOG_LEVEL` to `DEBUG`; remove it to return to INFO. A process-level value takes precedence. Existing processes keep their level until restarted; do not restart an active work area just to change verbosity.
+
+Events include role, PID, Windows session, timestamp, event name and, when available, an attempt identifier, duration or error code. An `*.start` without a matching `*.complete` or `*.failed` can identify a stalled or abruptly terminated operation, but is not by itself proof of its cause. The CLI and the host it launches share an attempt ID; an already-running agent is correlated by session and time. Exception messages, typed text, clipboard contents, full URLs and audio are not recorded. An abrupt kill or native crash may prevent a final event from being written. For deeper crash analysis, use Windows Error Reporting or a debugger to collect a dump deliberately; dumps can contain sensitive process memory. Logging storage failure does not prevent BgDesk from operating.
 - **Existing application views:** `open_console_view` shows a read-only view of a process's console buffer. `open_window_view` provides an interactive view of a selected native window; applications and controls differ in how they handle posted input, so verify the result in the application.
 - **Workplace control coordination:** Takeover is denied while an agent action is running; control is not handed back while user input is still being processed.
 - **Desktop viewer improvements:** The tray icon, close/reopen behavior, Ctrl+mouse-wheel view zoom and movement of area-filling windows have been updated. Zoom changes the viewer scale, not the background session's resolution. These viewer changes need further end-to-end validation.
 - **Lifecycle cleanup:** Agent disconnect and forced-exit cleanup have been exercised against a real background session to reduce leftover work areas and processes.
-- **Windows installer:** A per-user x64 MSI packages both executables. The experimental, unsigned [development prerelease](https://github.com/ronwarshawsky/background-computer-use/releases/tag/dev-0.1.0-20261124) was tested for installation, installed CLI/MCP status and uninstallation.
+- **Session recovery:** The host attempts to reconnect the existing child session without signing it out or closing its applications, including when Windows denies session-information queries. Automatic idle host shutdown is implemented but still needs end-to-end validation without older MCP clients.
+- **Bundled agent skill:** The MCP server exposes the `bgdesk` skill as a resource and a tool, and can install it explicitly for Codex or Claude Code without overwriting a different existing skill.
+- **Windows installer:** A per-user x64 MSI packages both executables. The experimental, unsigned [development prerelease](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/dev-0.1.0-20261124) was tested for installation, installed CLI/MCP status and uninstallation.
 
-**Current limitations:** Browser-window handoff is disabled because the captured image cannot yet be reliably verified against the selected browser tab. Native-window input and workplace coordination have passed focused real-session tests, but one coordination run timed out; they are not a guarantee for every application. Changing the actual background-session resolution is not yet implemented. This snapshot is not a production release.
+**Current limitations:** Browser and native-window handoff are development features; see the setup and validation notes below. Applications differ in how they handle capture and background input. Changing the actual background-session resolution is not yet implemented. This snapshot is not a production release.
 
 ### Development MSI
 
-On Windows x64 with the .NET 10 SDK and WiX 5 installed, run `pwsh -File .\build-msi.ps1` to build a per-user MSI in `artifacts`. Pass `-Wix` with the path to `wix.exe` if it is not on PATH. The package includes both self-contained executables and installs separately from upstream BgDesk. It does not enable Windows child sessions or modify agent configuration; use the installed `bgdesk.exe enable` and `bgdesk.exe install <agent>` commands when those setup steps are needed. Windows child-session support and authorization are still required. The current browser-window handoff remains unavailable until its capture path is verified.
+On Windows x64 with the .NET 10 SDK and WiX 5 installed, run `pwsh -File .\build-msi.ps1` to build a per-user MSI in `artifacts`. Pass `-Wix` with the path to `wix.exe` if it is not on PATH. The package includes both self-contained executables and installs separately from upstream BgDesk. It does not enable Windows child sessions or modify agent configuration; use the installed `agenticwinheadless.exe enable` and `agenticwinheadless.exe install <agent>` commands when those setup steps are needed. Windows child-session support and authorization are still required.
 
-## Install
+### Existing-window handoff
+
+`list_handoff_windows` lists visible windows on the regular desktop and tabs exposed by the AgenticWinHeadless browser extension. Use the exact PID and HWND with `open_window_view`; for Chrome or Edge also provide the bridge PID, tab ID, window ID and URL from discovery. The viewer runs in the background layer; the original application remains in its Windows session and its window is moved outside the visible desktop while it is handed off. `close_window_view` closes only the view and restores the window position. A separate recovery helper attempts the same restoration if the source helper exits unexpectedly. The existing workplace lets the user take control of a background layer and return control to the agent.
+
+For browser handoff, install the MSI, open Chrome's `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select `%LOCALAPPDATA%\Programs\AgenticWinHeadless\browser-extension` (or the corresponding custom install folder). Edge uses `edge://extensions`. The extension requests access to tabs, native messaging and the browser debugger to capture and control the selected page. It uses a separate native-host registration and does not require Notepad Manager. Missing extensions or unsupported windows are reported; do not assume an application accepted input without checking its result.
+
+## Use the bundled agent skill
+
+Register the MCP server using `agenticwinheadless install codex` or `agenticwinheadless install claude-code`. Then install its bundled skill explicitly:
+
+New registrations use the server name `agenticwinheadless`; clients may display tools as `mcp__agenticwinheadless__screenshot`, for example. The installer migrates a legacy `bgdesk` registration and preserves its client settings. If both names exist, it leaves the configuration unchanged. Restart or reconnect the client to load the new name. Use `--name bgdesk` only when an explicit legacy registration is needed.
+
+```powershell
+agenticwinheadless install-skill codex
+# Or: agenticwinheadless install-skill claude-code
+```
+
+An agent can instead call `get_skill`, read the `skill://bgdesk/SKILL.md` MCP resource, or call `install_bgdesk_skill` with `agent` set to `codex` or `claude-code`. Installation is never performed during MCP startup, and a different existing skill is preserved. Some agent clients need a new session to discover an installed skill; MCP resource discovery support varies by client.
+
+The skill is embedded in the CLI executable, including single-file builds. The existing development MSI predates this feature; build a new package from the updated source to include it.
+
+## Upstream installer (not this fork)
 
 Each line downloads the latest release to `%LOCALAPPDATA%\Programs\BgDesk`, puts it on your PATH and registers the MCP server in that agent. Run it in PowerShell.
 
@@ -64,7 +96,7 @@ Codex has been registered and driven end to end, and Claude Code registered. For
 
 - Windows 10 or 11, x64 (child sessions exist since Windows 8; developed on Windows 11 Enterprise 25H2). Nothing else to install: the release includes its own .NET runtime.
 - A Windows account **with a password**. Windows refuses Remote Desktop logons for blank-password accounts, and a PIN does not count.
-- Administrator rights once, for `bgdesk enable`.
+- Administrator rights once, for `agenticwinheadless enable`.
 
 The first start shows the standard Windows credential prompt. After a successful logon the password is kept in Windows Credential Manager as `BgDesk/child-session` and later starts are silent.
 
@@ -94,7 +126,7 @@ BgDesk uses a Windows **child session**, a documented loopback Remote Desktop se
 | --- | --- | --- |
 | `bgdeskw host` | your session | Hosts the Remote Desktop control off-screen, keeps the child session alive, and serves the agent workplace on `127.0.0.1`. Tray icon to open the workplace, look at the background session or stop it. Independent of the MCP client: if it stops, the next tool call reconnects to the same session with its apps still open. |
 | `bgdeskw agent` | child session | Captures the screen and sends real mouse and keyboard input. Listens on a current-user-only named pipe. |
-| `bgdesk mcp` | wherever the MCP client starts it | stdio MCP server. Starts the desktop when a tool needs it; `desktop_status` only inspects the existing session. |
+| `agenticwinheadless mcp` | wherever the MCP client starts it | stdio MCP server. Starts the desktop when a tool needs it; `desktop_status` only inspects the existing session. |
 
 ## Layers
 
@@ -143,7 +175,7 @@ Shortcuts that act on the whole screen rather than on a window are refused with 
 
 ## Agent workplace
 
-Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone Chrome/Edge app window, or click **Open agent workplace** on the tray icon). It opens a local page served by the host on `127.0.0.1` that shows every connected agent at once:
+Run `agenticwinheadless workplace` (or `agenticwinheadless workplace --app` to open it as a standalone Chrome/Edge app window, or click **Open agent workplace** on the tray icon). It opens a local page served by the host on `127.0.0.1` that shows every connected agent at once:
 
 - **Wall of agents**: one live thumbnail per agent (about 1 frame/s, shrunk in place during the screen copy), named after the MCP client (`Codex`, `Claude Code`, `Cursor`, ...), with its state (`Working`, `Idle`, `Needs you`, `You`) and its latest action. Typed text is never recorded—only the character count—and URLs are recorded as their host name only.
 - **Focus view**: click a card to watch that agent's 1440x900 screen live, with its window list and a timeline of recent actions (each with a small picture of the screen taken just after the action).
@@ -152,11 +184,11 @@ Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone C
   - The agent can still look (`screenshot`, `list_windows`, `clipboard_read`), so it sees what you do, but any action it tries is held for up to 25 seconds and then answered in plain text (`Not done: the user is working in this layer right now...`), never as an error, and is not replayed onto the changed screen after you hand back.
   - Control returns to the agent when you click **Hand back**, when the page closes (releasing any mouse button held for a drag), or after 2 minutes without input.
 - **Asking for you**: when an agent hits a login, a captcha, a payment or a decision that is yours, it calls `ask_user`. Its card highlights as `Needs you` with the message and the tab title shows the count; once you take over and hand the screen back (or dismiss the request), the call returns and the agent continues.
-- **Access**: the listener binds to `127.0.0.1` only, checks the `Host` header (blocking DNS rebinding) and WebSocket `Origin`, sets a strict Content Security Policy with no external assets, and requires a 192-bit token stored in `web.token` under `%LOCALAPPDATA%\BgDesk` (exchanged once for an `HttpOnly; SameSite=Strict` cookie by `bgdesk workplace`).
+- **Access**: the listener binds to `127.0.0.1` only, checks the `Host` header (blocking DNS rebinding) and WebSocket `Origin`, sets a strict Content Security Policy with no external assets, and requires a 192-bit token stored in `web.token` under `%LOCALAPPDATA%\BgDesk` (exchanged once for an `HttpOnly; SameSite=Strict` cookie by `agenticwinheadless workplace`).
 
 ## Tools
 
-`desktop_status` reports whether the existing host and background agent are reachable, along with the child session ID, active layer IDs, and a reason when the desktop is not ready. It does not start a desktop or create an agent layer. The same information is available with `bgdesk status`.
+`desktop_status` reports whether the existing host and background agent are reachable, along with the child session ID, active layer IDs, and a reason when the desktop is not ready. It does not start a desktop or create an agent layer. The same information is available with `agenticwinheadless status`.
 
 | Tool | What it does |
 | --- | --- |
@@ -169,6 +201,8 @@ Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone C
 | `type` | Unicode text. |
 | `launch` | Start a program, document, folder or web address in the agent's layer. Says so when the program opened no window. |
 | `list_windows` | Visible windows in the agent's layer with rectangles. |
+| `list_handoff_windows` | Find visible source-session windows and connected browser tabs for handoff. |
+| `open_window_view`, `close_window_view` | Park a selected source window, operate its background view, and return it without closing the source app. |
 | `open_console_view` | Open a read-only, live view of the visible console buffer for an explicitly selected process ID. The target remains in its original session. |
 | `clipboard_read`, `clipboard_write` | Text on the layer's clipboard, which is separate from yours and from other layers'. |
 | `ask_user` | Ask the user to step in through the agent workplace (for a login, captcha, payment or decision) and wait for them to take over and hand the screen back, or to dismiss the request. |
@@ -179,11 +213,11 @@ Run `bgdesk workplace` (or `bgdesk workplace --app` to open it as a standalone C
 ## CLI
 
 ```
-bgdesk mcp | install <agent> | uninstall <agent>
-bgdesk up [width height] | down | workplace [--print|--app] | status | shot <file.png> | call <op> [json] | enable | disable
+agenticwinheadless mcp | install <agent> | uninstall <agent>
+agenticwinheadless up [width height] | down | workplace [--print|--app] | status | diagnose | shot <file.png> | call <op> [json] | enable | disable
 ```
 
-The background desktop is 6360x3228 unless `up` is given another size; a smaller desktop is divided into as many layers as fit, or used whole as one layer. `bgdesk down` logs the whole background session off, with every layer; `shot` and `call` use a layer named `main` unless the JSON names another with `"layer"`.
+The background desktop is 6360x3228 unless `up` is given another size; a smaller desktop is divided into as many layers as fit, or used whole as one layer. `agenticwinheadless down` logs the whole background session off, with every layer; `shot` and `call` use a layer named `main` unless the JSON names another with `"layer"`.
 
 ## Build from source
 
@@ -192,7 +226,7 @@ dotnet build src\bgdeskw\bgdeskw.csproj -c Release
 dotnet build src\bgdesk\bgdesk.csproj -c Release
 ```
 
-Building needs the .NET 10 SDK. Both land in `dist\`. A running agent keeps `bgdeskw.exe` in use: stop the desktop (`bgdesk down`) first, or rename the files in use, build, and restart the agent.
+Building needs the .NET 10 SDK. Both land in `dist\`. A running agent keeps `bgdeskw.exe` in use: stop the desktop (`agenticwinheadless down`) first, or rename the files in use, build, and restart the agent.
 
 ## What has been tested
 
@@ -243,7 +277,7 @@ Not tested: game engines, sessions lasting hours, other Windows editions and bui
 - Stores your account password in Windows Credential Manager under `BgDesk/child-session`. Delete it there at any time. A stored password that stops working is removed automatically.
 - While a desktop is starting, writes two per-user autostart entries that launch the agent: `HKCU\Environment\UserInitMprLogonScript` and `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BgDeskAgent`. Both are removed as soon as the agent answers, and an existing logon script value is restored. Security software may flag the logon script entry.
 - Writes volatile keys under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\<child session id>` so Explorer in the background session skips your startup apps.
-- `bgdesk install` edits the chosen agent's MCP configuration and keeps the original as `<name>.bak-bgdesk` beside it.
+- `agenticwinheadless install` edits the chosen agent's MCP configuration and keeps the original as `<name>.bak-agenticwinheadless-<id>` beside it.
 - In the first three minutes of the background session, ends `jabswitch.exe` (the Java Access Bridge helper that Windows starts at the beginning of a session, and which fails there and puts an error box over an agent's area) and closes "Application Error" boxes that no agent's program put up.
 - Keeps state in `%LOCALAPPDATA%\BgDesk`.
 

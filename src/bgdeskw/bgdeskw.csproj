@@ -13,6 +13,8 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <Compile Include="..\Shared\*.cs" />
     <EmbeddedResource Include="web\*" LogicalName="web/%(Filename)%(Extension)" />
   </ItemGroup>

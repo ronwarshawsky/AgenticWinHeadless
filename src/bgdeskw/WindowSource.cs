@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 
 namespace BgDesk;
 
-/// <summary>Runs in the source session; never changes the target's session or foreground state.</summary>
+/// <summary>Runs in the source session and parks the target window while the background view is active.</summary>
 internal static class WindowSource
 {
     internal static int Run(string pidText, string startText, string handleText, string pipeName, bool browser = false)
@@ -22,12 +22,6 @@ internal static class WindowSource
             using var target = Process.GetProcessById(pid);
             var top = new IntPtr(rawHandle);
             Validate(target, start, top);
-            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            pipe.WaitForConnectionAsync(deadline.Token).GetAwaiter().GetResult();
-            using var input = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
-            using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
             BrowserWindowLease? lease = null;
             string? browserError = null;
             if (browser)
@@ -35,20 +29,37 @@ internal static class WindowSource
                 try { lease = new BrowserWindowLease(JsonNode.Parse(Console.In.ReadLine() ?? throw new IOException("Browser identity is missing"))!.AsObject(), top, pid); }
                 catch (Exception error) { browserError = error.Message; }
             }
+            // An invalid browser identity must not move the user's window at all.
+            using var handoff = browserError is null ? WindowHandoff.Begin(target, top) : null;
             using var browserLease = lease;
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            pipe.WaitForConnectionAsync(deadline.Token).GetAwaiter().GetResult();
+            // The pipe owns the underlying stream. Do not flush the writer on disposal after
+            // the viewer disconnects; a broken-pipe flush would mask successful restoration.
+            var input = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+            var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
             var browserAttached = false;
             BrowserWindowLease.Frame? browserFrame = null;
             var browserWidth = 0;
             var browserHeight = 0;
             var browserClicked = false;
             IntPtr lastTarget = IntPtr.Zero;
-            while (input.ReadLine() is { } line)
+            while (true)
             {
+                string? line;
+                try { line = input.ReadLine(); }
+                catch (IOException) { break; }
+                if (line is null) break;
                 try
                 {
                     var request = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Invalid request");
                     Validate(target, start, top);
+                    handoff?.EnsureParked();
                     if (browserError is not null) throw new IOException(browserError);
+                    if ((string?)request["op"] != "frame" && GetForegroundWindow() == top)
+                        throw new InvalidOperationException("The source application is in use on the regular desktop; return control before acting");
                     if (browserLease is not null)
                     {
                         if (!browserAttached) { browserLease.Attach(); browserAttached = true; }
@@ -72,8 +83,6 @@ internal static class WindowSource
                         }
                         if (browserFrame is null || state.Url != browserFrame.Url)
                             throw new InvalidOperationException("The browser page changed; wait for the refreshed view and click the page again");
-                        if (GetForegroundWindow() == top)
-                            throw new InvalidOperationException("The source browser is in use on the main desktop; move focus elsewhere before background input");
                         if (operation is not ("click" or "scroll" or "text" or "key" or "chord")) throw new ArgumentException("Unsupported browser operation");
                         if ((operation is "text" or "key" or "chord") && !browserClicked)
                             throw new InvalidOperationException("Click the browser page before typing");
@@ -125,6 +134,17 @@ internal static class WindowSource
                             if (!ScreenToClient(top, ref topClient) || !GetClientRect(top, out var clientRect) ||
                                 topClient.X < clientRect.Left || topClient.Y < clientRect.Top || topClient.X >= clientRect.Right || topClient.Y >= clientRect.Bottom)
                                 throw new InvalidOperationException("Only the application client area can receive background input");
+                            if ((string?)request["op"] == "click" && (target.ProcessName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) || target.ProcessName.Equals("CalculatorApp", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                var title = new StringBuilder(256);
+                                GetWindowText(top, title, title.Capacity);
+                                if (title.ToString().Equals("Calculator", StringComparison.Ordinal))
+                                {
+                                    CalculatorWindowInput.Click(top, point);
+                                    reply = new JsonObject { ["posted"] = true };
+                                    break;
+                                }
+                            }
                             var child = browserLease is null ? Virtual.Deepest(top, point) : top;
                             if (GetAncestor(child, 2) != top) throw new InvalidOperationException("Input target is outside the selected window");
                             if ((string?)request["op"] == "click")
@@ -189,7 +209,7 @@ internal static class WindowSource
             }
             return 0;
         }
-        catch (Exception) { return 1; }
+        catch (Exception error) { try { Console.Error.WriteLine(error.Message); } catch (IOException) { } return 1; }
     }
 
     static void Validate(Process target, long start, IntPtr top)
@@ -199,6 +219,8 @@ internal static class WindowSource
         if (!IsWindow(top) || GetAncestor(top, 2) != top || GetWindowThreadProcessId(top, out var pid) == 0 || pid != target.Id)
             throw new InvalidOperationException("Target window exited or changed");
         if (!IsWindowVisible(top) || IsIconic(top)) throw new InvalidOperationException("Target window is hidden or minimized");
+        if (DwmGetWindowAttribute(top, 14, out var cloaked, sizeof(int)) != 0 || cloaked != 0)
+            throw new InvalidOperationException("Target window is cloaked or its visibility cannot be verified");
     }
 
     static void CheckInputTarget(IntPtr top, IntPtr target)
@@ -248,8 +270,10 @@ internal static class WindowSource
     [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo { public uint Size, Flags; public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret; public Rect CaretRect; }
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder text, int count);

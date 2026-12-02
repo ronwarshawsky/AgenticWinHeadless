@@ -7,6 +7,7 @@ static class Mcp
 {
     static readonly AgentClient Client = new();
     static readonly string LayerKey = "agent-" + Guid.NewGuid().ToString("N")[..8];
+    static readonly Dictionary<int, System.Diagnostics.Process> WindowSources = [];
 
     static JsonObject Tool(string name, string description, JsonObject? props = null, params string[] required) => new()
     {
@@ -36,6 +37,9 @@ static class Mcp
 
     static JsonArray Tools() =>
     [
+        Tool("get_skill", "Read the bundled AgenticWinHeadless skill without starting the background desktop."),
+        Tool("install_bgdesk_skill", "Install the bundled skill for the selected agent; an existing different skill is preserved.",
+            new JsonObject { ["agent"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("codex", "claude-code"), ["description"] = "Agent whose user-level skill directory should receive this skill." } }, "agent"),
         Tool("desktop_status", "Report the current background session and host status without starting a session or creating an agent layer."),
         Tool("screenshot", "Capture your layer: your own 1440x900 area of a background Windows desktop that the user does not see and that no other agent shares. Start programs in it with launch. Coordinates for every other tool are pixels of this image."),
         Tool("click", "Click in your layer.",
@@ -64,12 +68,15 @@ static class Mcp
         Tool("launch", "Start a program, document, folder or URL in your layer; its windows open there. Chromium browsers and Electron apps get a profile of their own per layer, so they start without the user's logins. When a program only passes its work to a copy already running, the result says so.",
             new JsonObject { ["command"] = P("string", "Executable, file path or URL"), ["args"] = P("string", "Command-line arguments"), ["cwd"] = P("string", "Working directory") }, "command"),
         Tool("list_windows", "List the visible windows in your layer with their rectangles."),
+        Tool("list_handoff_windows", "List visible windows in the current desktop session and connected browser tabs eligible for handoff."),
         Tool("open_console_view", "Open a read-only live view of one existing process's visible console buffer.",
             new JsonObject { ["pid"] = P("integer", "Process ID attached to the console") }, "pid"),
-        Tool("open_window_view", "Open an interactive background view of an explicitly selected native window. Browser windows are unavailable until their captured page can be verified.",
+        Tool("open_window_view", "Open an interactive background view of an explicitly selected window or browser tab. The application stays in its original session.",
             new JsonObject { ["pid"] = P("integer", "Window owner process ID"), ["hwnd"] = P("integer", "Top-level Windows window handle"),
-                ["browser_host_pid"] = P("integer", "Notepad Manager browser bridge process ID"), ["tab_id"] = P("integer", "Exact browser tab ID"),
+                ["browser_host_pid"] = P("integer", "AgenticWinHeadless browser bridge process ID"), ["tab_id"] = P("integer", "Exact browser tab ID"),
                 ["window_id"] = P("integer", "Exact browser window ID"), ["url"] = P("string", "Exact current browser tab URL") }, "pid", "hwnd"),
+        Tool("close_window_view", "Close one background window view and return control without closing the source app or other layer windows.",
+            new JsonObject { ["viewer_pid"] = P("integer", "Viewer PID returned by open_window_view") }, "viewer_pid"),
         Tool("clipboard_read", "Read text from your layer's clipboard (separate from the user's clipboard and from other agents')."),
         Tool("clipboard_write", "Put text on your layer's clipboard.", new JsonObject { ["text"] = P("string", "Text") }, "text"),
         Tool("ask_user", "Ask the user for help when you cannot go on without them: a login, a captcha, a payment, or a decision that is theirs. The user sees your message in the agent workplace, can take over your screen, and hands it back. The call waits for that (up to wait_seconds), then tells you what happened. Take a screenshot afterwards: the screen will have changed.",
@@ -97,8 +104,9 @@ static class Mcp
                     res["result"] = new JsonObject
                     {
                         ["protocolVersion"] = (string?)msg["params"]?["protocolVersion"] ?? "2025-06-18",
-                        ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                        ["capabilities"] = new JsonObject { ["tools"] = new JsonObject(), ["resources"] = new JsonObject() },
                         ["serverInfo"] = new JsonObject { ["name"] = "bgdesk", ["version"] = "2.0.0" },
+                        ["instructions"] = "Use get_skill or resource skill://bgdesk/SKILL.md for background desktop guidance. Install the skill only when requested.",
                     };
                     break;
                 case "ping":
@@ -106,6 +114,21 @@ static class Mcp
                     break;
                 case "tools/list":
                     res["result"] = new JsonObject { ["tools"] = Tools() };
+                    break;
+                case "resources/list":
+                    res["result"] = new JsonObject { ["resources"] = new JsonArray(new JsonObject
+                    {
+                        ["uri"] = Skill.Uri, ["name"] = "BgDesk skill", ["description"] = Skill.Description, ["mimeType"] = "text/markdown"
+                    }) };
+                    break;
+                case "resources/read":
+                    if ((string?)msg["params"]?["uri"] != Skill.Uri)
+                        res["error"] = new JsonObject { ["code"] = -32602, ["message"] = "Unknown resource URI" };
+                    else
+                        res["result"] = new JsonObject { ["contents"] = new JsonArray(new JsonObject
+                        {
+                            ["uri"] = Skill.Uri, ["mimeType"] = "text/markdown", ["text"] = Skill.Text()
+                        }) };
                     break;
                 case "tools/call":
                     res["result"] = CallTool((string)msg["params"]!["name"]!, msg["params"]!["arguments"] as JsonObject ?? new JsonObject());
@@ -127,11 +150,26 @@ static class Mcp
 
     static JsonObject CallTool(string name, JsonObject args)
     {
+        // Log only a fixed allowlist of lifecycle operations, never request data or input actions.
+        var tracked = name switch
+        {
+            "launch" => "tool.launch", "open_window_view" => "tool.open_window_view",
+            "close_window_view" => "tool.close_window_view", "open_console_view" => "tool.open_console_view",
+            "desktop_stop" => "tool.stop", _ => null,
+        };
+        var started = tracked is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        var previousAttempt = tracked is null ? null : Diagnostics.SetAttempt(Guid.NewGuid().ToString("N"));
+        if (tracked is not null) Diagnostics.Info(tracked + ".start");
         System.Diagnostics.Process? windowSource = null;
         var windowOpened = false;
         try
         {
+            if (name == "get_skill") return Text(Skill.Text());
+            if (name == "install_bgdesk_skill") return Text(Skill.Install((string?)args["agent"] ?? throw new ArgumentException("agent is required")));
             if (name == "desktop_status") return Text(Desktop.Status().ToJsonString());
+            if (name == "list_handoff_windows") return Text(HandoffDiscovery.List().ToJsonString());
+            if (name == "close_window_view" && !WindowSources.ContainsKey((int?)args["viewer_pid"] ?? 0))
+                throw new InvalidOperationException("Window view is not owned by this client or has already closed");
             Desktop.EnsureUp();
             var q = (JsonObject)args.DeepClone();
             q["op"] = name switch { "list_windows" => "windows", "desktop_stop" => "release", _ => name };
@@ -152,15 +190,9 @@ static class Mcp
                 using var self = System.Diagnostics.Process.GetCurrentProcess();
                 if (target.HasExited || target.SessionId != self.SessionId) throw new InvalidOperationException("Window must be in the BgDesk host session");
                 var browser = target.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || target.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase);
-                #if !BGDESK_BROWSER_EXPERIMENT
-                if (browser)
-                {
-                    // PrintWindow can return success while Chromium is still displaying a stale or blank
-                    // page. The bridge verifies tab identity, not the pixels. Do not allow a viewer to
-                    // post input until a capture path has been validated against the selected tab.
-                    throw new InvalidOperationException("Browser window handoff is unavailable: the captured page cannot yet be verified against the selected tab.");
-                }
-                #endif
+                if (browser && ((int?)q["browser_host_pid"] is null || (long?)q["tab_id"] is null ||
+                    (long?)q["window_id"] is null || (string?)q["url"] is null))
+                    throw new ArgumentException("Browser handoff requires an active AgenticWinHeadless extension and exact tab identity from list_handoff_windows");
                 var start = target.StartTime.ToUniversalTime().Ticks;
                 var source = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
                 windowSource = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe"))
@@ -192,6 +224,8 @@ static class Mcp
                 else
                 {
                     Program.Check(Client.Call(q));
+                    foreach (var helper in WindowSources.Values) helper.Dispose();
+                    WindowSources.Clear();
                     return Text("layer closed");
                 }
             }
@@ -216,6 +250,18 @@ static class Mcp
                 catch { relay.Dispose(); throw; }
             }
             var r = Program.Check(response);
+            if (name == "close_window_view")
+            {
+                var viewerPid = (int)args["viewer_pid"]!;
+                using var helper = WindowSources[viewerPid];
+                WindowSources.Remove(viewerPid);
+                if (!helper.WaitForExit(10000))
+                {
+                    try { helper.Kill(); helper.WaitForExit(5000); } catch (InvalidOperationException) { }
+                    throw new TimeoutException("Window view closed, but restoration timed out; the recovery helper was asked to restore it");
+                }
+                if (helper.ExitCode != 0) throw new IOException("Window view closed, but the source helper reported a restoration error");
+            }
             if (name == "desktop_stop") return Text("layer closed");
             // The user has this layer, or worked in it since the agent last looked: nothing was done, and that is said plainly (it is not a failure).
             if (r["held"] is not null) return Text((string)r["notice"]!);
@@ -242,8 +288,13 @@ static class Mcp
                     return Text($"Opened read-only console view (viewer pid {r["pid"]}, transport {(string?)r["transport"] ?? "unknown"}).");
                 case "open_window_view":
                     if ((int?)r["pid"] is null) throw new IOException("Window viewer did not report its process ID");
+                    if (windowSource is null) throw new IOException("Window source did not start");
+                    _ = windowSource.Handle; // Keep a stable handle so a fast exit still has a readable exit code.
+                    WindowSources[(int)r["pid"]!] = windowSource;
                     windowOpened = true;
                     return Text($"Opened window view (viewer pid {r["pid"]}); input is posted and application effects require verification.");
+                case "close_window_view":
+                    return Text("Window view closed and handoff released.");
                 default:
                     // An action done without taking the front may be ignored by an app; say when nothing showed.
                     var text = r["changed"] is { } c && !(bool)c
@@ -254,14 +305,20 @@ static class Mcp
         }
         catch (Exception ex)
         {
+            if (tracked is not null) Diagnostics.Failure(tracked + ".failed", ex);
             return Text(ex.Message, true);
         }
         finally
         {
+            if (tracked is not null)
+            {
+                Diagnostics.Info(tracked + ".end", (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                Diagnostics.SetAttempt(previousAttempt);
+            }
             if (windowSource is not null)
             {
                 if (!windowOpened) { try { if (!windowSource.HasExited) windowSource.Kill(); } catch (InvalidOperationException) { } }
-                windowSource.Dispose();
+                if (!windowOpened) windowSource.Dispose();
             }
         }
     }

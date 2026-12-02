@@ -1,18 +1,18 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Background Computer Use" Manufacturer="Background Computer Use contributors" Version="$(var.Version)"
-           UpgradeCode="6D3B350E-0104-4A69-8065-8C3466C09139" Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Background Computer Use is already installed." />
+  <Package Name="AgenticWinHeadless" Manufacturer="AgenticWinHeadless contributors" Version="$(var.Version)"
+           UpgradeCode="A3AC80B5-5851-4D51-A942-2D5C4DE1F196" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AgenticWinHeadless is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon" SourceFile="$(sys.SOURCEFILEDIR)..\src\Shared\bgdesk.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="INSTALLFOLDER">
-      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\Background Computer Use\Installer" Name="InstallDir" Type="raw" />
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\AgenticWinHeadless\Installer" Name="InstallDir" Type="raw" />
     </Property>
     <UI>
       <TextStyle Id="AppFont" FaceName="Segoe UI" Size="9" />
       <Property Id="DefaultUIFont" Value="AppFont" />
       <Property Id="ErrorDialog" Value="InstallError" />
-      <Dialog Id="InstallError" Width="270" Height="105" Title="Background Computer Use Setup" ErrorDialog="yes">
+      <Dialog Id="InstallError" Width="270" Height="105" Title="AgenticWinHeadless Setup" ErrorDialog="yes">
         <Control Id="ErrorText" Type="Text" X="15" Y="15" Width="240" Height="55" TabSkip="no" NoPrefix="yes" Text="Installation error" />
         <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Yes"><Publish Event="EndDialog" Value="ErrorYes" /></Control>
         <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="No"><Publish Event="EndDialog" Value="ErrorNo" /></Control>
@@ -22,20 +22,20 @@
         <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Retry"><Publish Event="EndDialog" Value="ErrorRetry" /></Control>
         <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Ignore"><Publish Event="EndDialog" Value="ErrorIgnore" /></Control>
       </Dialog>
-      <Dialog Id="Welcome" Width="370" Height="140" Title="Background Computer Use Setup">
-        <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="60" Text="Install Background Computer Use for your Windows account. Existing background sessions are not stopped by setup." />
+      <Dialog Id="Welcome" Width="370" Height="140" Title="AgenticWinHeadless Setup">
+        <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="60" Text="Install AgenticWinHeadless for your Windows account. Existing background sessions are not stopped by setup." />
         <Control Id="Install" Type="PushButton" X="214" Y="105" Width="65" Height="20" Default="yes" Text="Install"><Publish Event="EndDialog" Value="Return" /></Control>
         <Control Id="Cancel" Type="PushButton" X="285" Y="105" Width="65" Height="20" Cancel="yes" Text="Cancel"><Publish Event="EndDialog" Value="Exit" /></Control>
       </Dialog>
-      <Dialog Id="Progress" Width="370" Height="115" Title="Background Computer Use Setup" Modeless="yes">
-        <Control Id="Heading" Type="Text" X="20" Y="20" Width="330" Height="20" TabSkip="no" Text="Installing Background Computer Use..." />
+      <Dialog Id="Progress" Width="370" Height="115" Title="AgenticWinHeadless Setup" Modeless="yes">
+        <Control Id="Heading" Type="Text" X="20" Y="20" Width="330" Height="20" TabSkip="no" Text="Installing AgenticWinHeadless..." />
         <Control Id="Bar" Type="ProgressBar" X="20" Y="55" Width="330" Height="15"><Subscribe Event="SetProgress" Attribute="Progress" /></Control>
       </Dialog>
-      <Dialog Id="Success" Width="370" Height="140" Title="Background Computer Use Setup">
+      <Dialog Id="Success" Width="370" Height="140" Title="AgenticWinHeadless Setup">
         <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="60" Text="Installation completed. Use the Start menu shortcut to start the background desktop; see the README for MCP setup." />
         <Control Id="Finish" Type="PushButton" X="285" Y="105" Width="65" Height="20" Default="yes" Cancel="yes" Text="Finish"><Publish Event="EndDialog" Value="Return" /></Control>
       </Dialog>
-      <Dialog Id="Failure" Width="370" Height="140" Title="Background Computer Use Setup">
+      <Dialog Id="Failure" Width="370" Height="140" Title="AgenticWinHeadless Setup">
         <Control Id="Message" Type="Text" X="20" Y="20" Width="330" Height="45" Text="Setup could not be completed." />
         <Control Id="Finish" Type="PushButton" X="285" Y="105" Width="65" Height="20" Default="yes" Cancel="yes" Text="Finish"><Publish Event="EndDialog" Value="Exit" /></Control>
       </Dialog>
@@ -48,20 +48,30 @@
     </UI>
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="Background Computer Use">
-          <Component Id="Application" Guid="D4D1BC99-3B48-4222-BFC4-58E051395115">
-            <File Id="BgdeskExe" Name="bgdesk.exe" Source="$(var.CliPath)" />
-            <File Id="BgdeskHostExe" Name="bgdeskw.exe" Source="$(var.HostPath)" />
+        <Directory Id="INSTALLFOLDER" Name="AgenticWinHeadless">
+          <Component Id="Application" Guid="2990AB9D-93CB-478D-9C31-BE7C8EEB058A">
+            <File Id="AgenticWinHeadlessExe" Name="agenticwinheadless.exe" Source="$(var.CliPath)" />
+            <File Id="AgenticWinHeadlessHostExe" Name="bgdeskw.exe" Source="$(var.HostPath)" />
+            <File Id="BrowserHostManifest" Name="native-host.json" Source="$(sys.SOURCEFILEDIR)..\browser-extension\native-host.json" />
             <File Id="License" Name="LICENSE.txt" Source="$(sys.SOURCEFILEDIR)..\LICENSE" />
-            <Shortcut Id="StartShortcut" Directory="AppMenu" Name="Background Computer Use" Target="[#BgdeskExe]" Arguments="up" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+            <Shortcut Id="StartShortcut" Directory="AppMenu" Name="AgenticWinHeadless" Target="[#AgenticWinHeadlessExe]" Arguments="up" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
             <RemoveFolder Id="RemoveMenu" Directory="AppMenu" On="uninstall" />
-            <RegistryValue Root="HKCU" Key="Software\Background Computer Use\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
-            <RegistryValue Root="HKCU" Key="Software\Background Computer Use\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+            <RegistryValue Root="HKCU" Key="Software\AgenticWinHeadless\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\AgenticWinHeadless\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+            <RegistryValue Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" Type="string" Value="[INSTALLFOLDER]native-host.json" />
+            <RegistryValue Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" Type="string" Value="[INSTALLFOLDER]native-host.json" />
           </Component>
+          <Directory Id="BrowserExtensionFolder" Name="browser-extension">
+            <Component Id="BrowserExtension" Guid="297F0FE0-BDDF-4522-83B5-8EFD563A3E41">
+              <File Id="BrowserExtensionManifest" Name="manifest.json" Source="$(sys.SOURCEFILEDIR)..\browser-extension\manifest.json" KeyPath="yes" />
+              <File Id="BrowserExtensionWorker" Name="worker.js" Source="$(sys.SOURCEFILEDIR)..\browser-extension\worker.js" />
+              <File Id="BrowserExtensionLicense" Name="NOTEPAD-MANAGER-LICENSE.txt" Source="$(sys.SOURCEFILEDIR)..\browser-extension\NOTEPAD-MANAGER-LICENSE.txt" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
-    <StandardDirectory Id="ProgramMenuFolder"><Directory Id="AppMenu" Name="Background Computer Use" /></StandardDirectory>
-    <Feature Id="Main" Title="Background Computer Use"><ComponentRef Id="Application" /></Feature>
+    <StandardDirectory Id="ProgramMenuFolder"><Directory Id="AppMenu" Name="AgenticWinHeadless" /></StandardDirectory>
+    <Feature Id="Main" Title="AgenticWinHeadless"><ComponentRef Id="Application" /><ComponentRef Id="BrowserExtension" /></Feature>
   </Package>
 </Wix>

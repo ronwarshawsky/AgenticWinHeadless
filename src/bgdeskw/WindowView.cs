@@ -176,6 +176,17 @@ internal sealed class WindowView : Form
         catch (Exception) { return 1; }
     }
 
+    internal static JsonObject Close(Layer layer, int pid)
+    {
+        if (!layer.WindowViewProcesses.TryGetValue(pid, out var start)) throw new InvalidOperationException("Window view is not owned by this layer");
+        using var process = Process.GetProcessById(pid);
+        if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != start) throw new InvalidOperationException("Window view exited or changed");
+        if (!process.CloseMainWindow()) throw new InvalidOperationException("Window view could not be closed");
+        if (!process.WaitForExit(10000)) throw new TimeoutException("Window view did not close");
+        layer.WindowViewProcesses.Remove(pid);
+        return new JsonObject();
+    }
+
     internal static bool Owns(Layer layer, IntPtr window)
     {
         GetWindowThreadProcessId(window, out var pid);

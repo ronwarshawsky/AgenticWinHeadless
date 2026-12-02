@@ -45,7 +45,7 @@ public class BgDeskConsoleEndToEndTests
     }
 
     [TestMethod, Timeout(30000)]
-    public async Task UnverifiedBrowserCaptureIsRejectedWithoutChangingSource()
+    public async Task BrowserWithoutBridgeIdentityIsRejectedWithoutChangingSource()
     {
         var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
         var currentSession = Process.GetCurrentProcess().SessionId;
@@ -63,7 +63,7 @@ public class BgDeskConsoleEndToEndTests
                 new JsonObject { ["pid"] = chrome.Id, ["hwnd"] = hwnd.ToInt64() } });
             var result = reply["result"]!;
             Assert.AreEqual(true, (bool?)result["isError"]);
-            StringAssert.Contains((string)result["content"]![0]!["text"]!, "captured page cannot yet be verified");
+            StringAssert.Contains((string)result["content"]![0]!["text"]!, "requires an active AgenticWinHeadless extension");
             chrome.Refresh();
             Assert.IsFalse(chrome.HasExited);
             Assert.AreEqual(hwnd, chrome.MainWindowHandle);
@@ -647,6 +647,8 @@ public class BgDeskConsoleEndToEndTests
             while (!File.Exists(infoPath) && !fixture.HasExited && DateTime.UtcNow < until) await Task.Delay(100);
             Assert.IsTrue(File.Exists(infoPath), fixture.HasExited ? await fixture.StandardError.ReadToEndAsync() : "Fixture did not start");
             var info = JsonNode.Parse(await File.ReadAllTextAsync(infoPath))!;
+            var sourceWindow = new IntPtr((long)info["window"]!);
+            Assert.IsTrue(GetWindowRect(sourceWindow, out var initialBounds));
             var pipeName = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
             helper = Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe")) {
                 UseShellExecute = false, CreateNoWindow = true,
@@ -654,6 +656,9 @@ public class BgDeskConsoleEndToEndTests
             })!;
             using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await pipe.ConnectAsync(15000);
+            Assert.IsTrue(GetWindowRect(sourceWindow, out var parkedBounds));
+            Assert.AreNotEqual(initialBounds.Left, parkedBounds.Left, "The source was not parked for the handoff");
+            Assert.IsTrue(parkedBounds.Right <= GetSystemMetrics(76), "The parked source remains on the visible virtual desktop");
             using var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
             async Task Invoke(JsonObject q) {
@@ -670,6 +675,72 @@ public class BgDeskConsoleEndToEndTests
             var text = new StringBuilder(256);
             SendMessageTimeout(new IntPtr((long)info["edit"]!), 0x000d, new IntPtr(text.Capacity), text, 2, 1000, out _);
             Assert.AreEqual("new text", text.ToString(), "The source helper did not apply Ctrl+A");
+            Assert.IsTrue(SetWindowPos(sourceWindow, IntPtr.Zero, parkedBounds.Left + 10, parkedBounds.Top, 0, 0, 0x0001 | 0x0004 | 0x0010));
+            await output.WriteLineAsync(new JsonObject { ["op"] = "text", ["text"] = "must not be sent" }.ToJsonString());
+            var rejected = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!;
+            StringAssert.Contains((string)rejected["error"]!, "source window moved");
+            text.Clear();
+            SendMessageTimeout(new IntPtr((long)info["edit"]!), 0x000d, new IntPtr(text.Capacity), text, 2, 1000, out _);
+            Assert.AreEqual("new text", text.ToString(), "Input reached the source after its position changed");
+            Assert.IsTrue(SetWindowPos(sourceWindow, IntPtr.Zero, parkedBounds.Left, parkedBounds.Top, 0, 0, 0x0001 | 0x0004 | 0x0010));
+            helper.Kill(); await helper.WaitForExitAsync();
+            until = DateTime.UtcNow.AddSeconds(10);
+            var restored = false;
+            while (DateTime.UtcNow < until)
+            {
+                restored = GetWindowRect(sourceWindow, out var current) && current.Left == initialBounds.Left && current.Top == initialBounds.Top;
+                if (restored) break;
+                await Task.Delay(100);
+            }
+            GetWindowRect(sourceWindow, out var finalBounds);
+            Assert.IsTrue(restored, $"The window was not restored after the helper exited unexpectedly: expected {initialBounds.Left},{initialBounds.Top}; got {finalBounds.Left},{finalBounds.Top}; parked {parkedBounds.Left},{parkedBounds.Top}");
+            Assert.IsFalse(fixture.HasExited, "Window recovery must not stop the source application");
+        }
+        finally
+        {
+            if (helper is not null) { if (!helper.HasExited) { helper.Kill(); await helper.WaitForExitAsync(); } helper.Dispose(); }
+            if (!fixture.HasExited) { fixture.Kill(); await fixture.WaitForExitAsync(); }
+            if (File.Exists(infoPath)) File.Delete(infoPath);
+        }
+    }
+
+    [TestMethod, Timeout(60000)]
+    public async Task SourceHelperRestoresWindowWhenViewCloses()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var infoPath = Path.Combine(Path.GetTempPath(), "bgdesk-window-" + Guid.NewGuid().ToString("N") + ".json");
+        using var fixture = Process.Start(new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardError = true, ArgumentList = { "-NoProfile", "-File", Path.Combine(AppContext.BaseDirectory, "window-native-fixture.ps1"), "-InfoPath", infoPath } })!;
+        Process? helper = null;
+        try
+        {
+            var until = DateTime.UtcNow.AddSeconds(20);
+            while (!File.Exists(infoPath) && !fixture.HasExited && DateTime.UtcNow < until) await Task.Delay(100);
+            Assert.IsTrue(File.Exists(infoPath), "Fixture did not start");
+            var info = JsonNode.Parse(await File.ReadAllTextAsync(infoPath))!;
+            var hwnd = new IntPtr((long)info["window"]!);
+            Assert.IsTrue(GetWindowRect(hwnd, out var before));
+            var name = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
+            helper = Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+                ArgumentList = { "window-source", fixture.Id.ToString(), fixture.StartTime.ToUniversalTime().Ticks.ToString(), hwnd.ToInt64().ToString(), name } })!;
+            using (var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous))
+            {
+                await pipe.ConnectAsync(15000);
+                Assert.IsTrue(GetWindowRect(hwnd, out var parked));
+                Assert.AreNotEqual(before.Left, parked.Left, "The source was not parked");
+                Assert.IsTrue(parked.Right <= GetSystemMetrics(76), "The parked source remains on the visible virtual desktop");
+                var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
+                var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                await output.WriteLineAsync("{\"op\":\"frame\"}");
+                var response = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!;
+                Assert.IsNotNull(response["png"], "Source did not provide a real window frame");
+            }
+            await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(0, helper.ExitCode, "Source helper could not restore the window: " + await helper.StandardError.ReadToEndAsync());
+            Assert.IsTrue(GetWindowRect(hwnd, out var after));
+            Assert.AreEqual(before.Left, after.Left);
+            Assert.AreEqual(before.Top, after.Top);
+            Assert.IsFalse(fixture.HasExited, "Closing the view stopped the source application");
         }
         finally
         {
@@ -680,7 +751,7 @@ public class BgDeskConsoleEndToEndTests
     }
 
     [TestMethod, Timeout(120000)]
-    public async Task InteractiveNativeViewTypesWithoutMovingOrActivatingSource()
+    public async Task InteractiveNativeViewTypesWithoutActivatingSource()
     {
         var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
         var infoPath = Path.Combine(Path.GetTempPath(), "bgdesk-window-" + Guid.NewGuid().ToString("N") + ".json");
@@ -768,6 +839,10 @@ public class BgDeskConsoleEndToEndTests
     }
 
     [StructLayout(LayoutKind.Sequential)] struct NativePoint { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [StructLayout(LayoutKind.Sequential)] struct LastInputInfo { public uint Size, Time; }
     static uint LastInputTick()
     {

@@ -1,6 +1,5 @@
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -41,7 +40,7 @@ internal sealed class BrowserWindowLease : IDisposable
         var matches = new List<IntPtr>();
         EnumWindows((hwnd, _) =>
         {
-            if (!IsWindowVisible(hwnd)) return true;
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || DwmGetWindowAttribute(hwnd, 14, out var cloaked, sizeof(int)) != 0 || cloaked != 0) return true;
             GetWindowThreadProcessId(hwnd, out var pid);
             try
             {
@@ -128,7 +127,7 @@ internal sealed class BrowserWindowLease : IDisposable
         if (!_attachmentAttempted) return;
         _attachmentAttempted = false;
         try { Call(new JsonObject { ["operation"] = "debug_close", ["window_id"] = _windowId, ["lease"] = _lease }); }
-        catch (Exception error) when (error is IOException or SocketException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
+        catch (Exception error) when (error is IOException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
         finally { _watcher?.Dispose(); _watcher = null; }
     }
 
@@ -150,7 +149,7 @@ internal sealed class BrowserWindowLease : IDisposable
             Console.Out.WriteLine("ready"); Console.Out.Flush();
             parent.WaitForExit();
             try { Call(hostPid, new JsonObject { ["operation"] = "debug_close", ["window_id"] = windowId, ["lease"] = lease }); }
-            catch (Exception error) when (error is IOException or SocketException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
+            catch (Exception error) when (error is IOException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { }
             return 0;
         }
         catch (Exception) { return 1; }
@@ -162,37 +161,35 @@ internal sealed class BrowserWindowLease : IDisposable
     {
         using var host = Process.GetProcessById(hostPid);
         using var self = Process.GetCurrentProcess();
-        if (host.HasExited || host.SessionId != self.SessionId || !string.Equals(host.ProcessName, "notepad-browser-bridge", StringComparison.OrdinalIgnoreCase))
+        var expected = Path.Combine(AppContext.BaseDirectory, "agenticwinheadless.exe");
+        if (host.HasExited || host.SessionId != self.SessionId || !string.Equals(host.MainModule?.FileName, expected, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Browser bridge process changed");
-        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NotepadManager", "BrowserBridge", $"bridge-{hostPid}.json");
-        var file = new FileInfo(path);
-        if (!file.Exists || file.Length > 2048 || (file.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Browser bridge endpoint unavailable");
-        var endpoint = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-        if ((int?)endpoint["session"] != self.SessionId) throw new IOException("Browser bridge belongs to a different session");
-        var port = (int?)endpoint["port"] ?? 0;
-        var token = (string?)endpoint["token"];
-        if (port is < 1 or > 65535 || token is null || token.Length != 64 || !token.All(Uri.IsHexDigit)) throw new IOException("Browser bridge endpoint is invalid");
         var id = Guid.NewGuid().ToString("N"); request["id"] = id;
-        var payload = Encoding.UTF8.GetBytes(new JsonObject { ["token"] = token, ["request"] = request }.ToJsonString());
+        var payload = Encoding.UTF8.GetBytes(request.ToJsonString());
         if (payload.Length > 1_048_576) throw new IOException("Browser bridge request is too large");
-        using var client = new TcpClient();
-        client.ConnectAsync(IPAddress.Loopback, port).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
-        using var stream = client.GetStream(); stream.ReadTimeout = 15000; stream.WriteTimeout = 2000;
+        using var stream = new NamedPipeClientStream(".", "agenticwinheadless-browser-" + hostPid, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        stream.Connect(2000);
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         writer.Write(payload.Length); writer.Write(payload); writer.Flush();
-        var length = reader.ReadInt32();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var header = new byte[4];
+        try { stream.ReadExactlyAsync(header, timeout.Token).AsTask().GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { throw new TimeoutException("Browser bridge did not respond"); }
+        var length = BitConverter.ToInt32(header);
         if (length is <= 0 or > 1_048_576) throw new IOException("Invalid browser bridge response length");
-        var bytes = reader.ReadBytes(length);
-        if (bytes.Length != length) throw new IOException("Truncated browser bridge response");
+        var bytes = new byte[length];
+        try { stream.ReadExactlyAsync(bytes, timeout.Token).AsTask().GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { throw new TimeoutException("Browser bridge response timed out"); }
         var response = JsonNode.Parse(bytes)!.AsObject();
-        if ((string?)response["id"] != id || (bool?)response["ok"] != true) throw new IOException("Browser bridge rejected the operation or tab identity changed");
+        if ((string?)response["id"] != id || (bool?)response["ok"] != true) throw new IOException((string?)response["error"] ?? "Browser bridge rejected the operation or tab identity changed");
         return response;
     }
 
     delegate bool EnumWindow(IntPtr hwnd, IntPtr param);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr param);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
 }

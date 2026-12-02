@@ -27,7 +27,7 @@ internal sealed class ConsoleRelay : IDisposable
 
     internal static ConsoleRelay Start(int pid, long start, string? workerExecutable = null)
     {
-        var relay = new ConsoleRelay(pid, start, workerExecutable ?? Path.Combine(AppContext.BaseDirectory, "bgdesk.exe"));
+        var relay = new ConsoleRelay(pid, start, workerExecutable ?? Path.Combine(AppContext.BaseDirectory, "agenticwinheadless.exe"));
         relay.Completion = Task.Run(relay.Serve);
         return relay;
     }

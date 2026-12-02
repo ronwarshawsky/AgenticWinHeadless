@@ -16,9 +16,9 @@ foreach ($project in @(@('bgdesk', $cliOutput), @('bgdeskw', $hostOutput))) {
         "-p:OutputPath=$compileOutput\" -o $project[1]
     if ($LASTEXITCODE -ne 0) { throw "Publishing $($project[0]) failed with exit code $LASTEXITCODE." }
 }
-$msi = Join-Path $output "background-computer-use-$Version-x64.msi"
+$msi = Join-Path $output "AgenticWinHeadless-$Version-x64.msi"
 & $Wix build (Join-Path $PSScriptRoot 'installer\bgdesk.wxs') -arch x64 `
-    -d "Version=$Version" -d "CliPath=$(Join-Path $cliOutput 'bgdesk.exe')" `
+    -d "Version=$Version" -d "CliPath=$(Join-Path $cliOutput 'agenticwinheadless.exe')" `
     -d "HostPath=$(Join-Path $hostOutput 'bgdeskw.exe')" -o $msi
 if ($LASTEXITCODE -ne 0) { throw "Building the MSI failed with exit code $LASTEXITCODE." }
 Write-Output "Created $msi"

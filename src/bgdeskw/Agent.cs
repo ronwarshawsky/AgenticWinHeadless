@@ -24,14 +24,18 @@ static class Agent
 
     public static int Run()
     {
+        Diagnostics.Info("agent.start.check");
         if (!InAgentSession()) return 0;
 
         using var single = new Mutex(true, @"Local\bgdesk-agent", out var first);
         if (!first) return 0;
 
+        Diagnostics.Info("agent.desktop.wait.start");
         WaitForDesktop();
+        Diagnostics.Info("agent.desktop.wait.complete");
         Containment.Start();
         Layers.StartControlWatch();
+        Diagnostics.Info("agent.pipe.ready");
         while (true)
         {
             var pipe = new NamedPipeServerStream(Common.AgentPipe, PipeDirection.InOut,
@@ -108,7 +112,7 @@ static class Agent
                             else res = Handle(q);
                         }                        res["ok"] = true;
                     }
-                    catch (Exception ex) { res = new JsonObject { ["ok"] = false, ["error"] = ex.Message }; }
+                    catch (Exception ex) { Diagnostics.Failure("agent.request.failed", ex); res = new JsonObject { ["ok"] = false, ["error"] = ex.Message }; }
                     writer.WriteLine(res.ToJsonString());
                 }
             }
@@ -195,6 +199,9 @@ static class Agent
                 return Layers.RunInPlace(key, layer => WindowView.Open(layer,
                     (string?)q["source"] ?? throw new ArgumentException("window source is required"),
                     (int?)q["pid"] ?? throw new ArgumentException("pid is required")));
+            case "close_window_view":
+                return Layers.RunInPlace(key, layer => WindowView.Close(layer,
+                    (int?)q["viewer_pid"] ?? throw new ArgumentException("viewer_pid is required")));
             case "clipboard_read":
                 return new JsonObject { ["text"] = Layers.LayerClipboardText(key), ["route"] = "in-place" };
             case "clipboard_write":

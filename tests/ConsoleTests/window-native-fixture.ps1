@@ -11,7 +11,7 @@ public sealed class UnactivatedTestForm : Form {
 $form = [UnactivatedTestForm]::new()
 $form.Text = 'BgDesk disposable native fixture'
 $form.StartPosition = 'Manual'
-$form.Location = [System.Drawing.Point]::new(-20000, 0)
+$form.Location = [System.Drawing.Point]::new([System.Windows.Forms.SystemInformation]::VirtualScreen.Left - 3000, 0)
 $form.Size = [System.Drawing.Size]::new(600, 400)
 $edit = [System.Windows.Forms.TextBox]::new()
 $edit.Multiline = $true; $edit.Dock = 'Fill'; $form.Controls.Add($edit)

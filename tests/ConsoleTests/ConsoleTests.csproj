@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.10.0-preview-24080-01" />
     <PackageReference Include="MSTest.TestAdapter" Version="3.1.1" />
     <PackageReference Include="MSTest.TestFramework" Version="3.1.1" />
@@ -18,8 +19,12 @@
     <None Include="window-native-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="start-browser-source.ps1" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\src\bgdesk\ConsoleRelay.cs" Link="ConsoleRelay.cs" />
-    <Compile Include="..\..\src\bgdesk\ChildSessionRecovery.cs" Link="ChildSessionRecovery.cs" />
+    <Compile Include="..\..\src\bgdesk\Install.cs" Link="Install.cs" />
+    <Compile Include="..\..\src\bgdeskw\StartupEntries.cs" Link="StartupEntries.cs" />
+    <Compile Include="..\..\src\bgdeskw\CredentialFailure.cs" Link="CredentialFailure.cs" />
+    <Compile Include="..\..\src\bgdesk\AgentSession.cs" Link="AgentSession.cs" />
     <Compile Include="..\..\src\Shared\Common.cs" Link="Common.cs" />
+    <Compile Include="..\..\src\Shared\Diagnostics.cs" Link="Diagnostics.cs" />
     <Compile Include="..\..\src\Shared\DesktopLifecycle.cs" Link="DesktopLifecycle.cs" />
   </ItemGroup>
 </Project>
