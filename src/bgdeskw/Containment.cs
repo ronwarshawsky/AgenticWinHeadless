@@ -66,6 +66,8 @@ static class Containment
         try { Check(window, EventShow); } catch { }
     }
 
+    public static string? KnownOwnerOf(IntPtr window) => Owner.TryGetValue(window, out var key) ? key : null;
+
     /// <summary>True when the window's process was started on some layer.</summary>
     public static bool InAnyJob(IntPtr window, out string? key)
     {

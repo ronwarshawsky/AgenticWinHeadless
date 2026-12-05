@@ -34,11 +34,12 @@ sealed class RdpAx : AxHost
 /// because a minimised RDP client suppresses output) unless the user asks to look at it.
 /// </summary>
 [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-public sealed class HostForm : Form, IMsTscAxEvents
+public sealed partial class HostForm : Form, IMsTscAxEvents
 {
     static readonly Point Offscreen = new(-32000, -32000);
 
-    readonly int _width, _height;
+    int _width, _height;
+    readonly bool _applyPending, _showOnStart;
     readonly RdpAx _rdp = new();
     readonly Panel _viewport = new() { Dock = DockStyle.Fill, AutoScroll = true };
     readonly NotifyIcon _tray = new();
@@ -46,7 +47,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
     readonly ToolStripMenuItem _toggle = new();
     AxHost.ConnectionPointCookie? _events;
     bool _loggedIn, _peek, _closing;
-    readonly double _fitZoom;
+    double _fitZoom;
     double _zoom;
     readonly MouseHookProc _mouseHookCallback;
     IntPtr _mouseHook;
@@ -58,10 +59,12 @@ public sealed class HostForm : Form, IMsTscAxEvents
     bool _checkingIdle;
     Mutex? _shutdownGate;
 
-    public HostForm(int width, int height)
+    public HostForm(int width, int height, bool applyPending = false, bool showOnStart = false)
     {
         _width = width;
         _height = height;
+        _applyPending = applyPending;
+        _showOnStart = showOnStart;
         _idleDeadline = new IdleDeadline(_idleTimeout);
         Text = "BgDesk";
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -79,6 +82,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
         _rdp.Size = ClientSize;
         _viewport.Controls.Add(_rdp);
         Controls.Add(_viewport);
+        InitializeDesktopMenu();
         _mouseHookCallback = MouseHook;
 
         _toggle.Click += (_, _) => SetPeek(!_peek);
@@ -169,6 +173,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
                 _tray.ShowBalloonTip(3000, "BgDesk", "Could not hide the background desktop window.", ToolTipIcon.Warning);
         }
         else Location = Offscreen;
+        UpdateOverlayVisibility();
     }
 
     void StartMouseHook()
@@ -216,16 +221,23 @@ public sealed class HostForm : Form, IMsTscAxEvents
         _rdp.Size = new Size(Math.Max(1, (int)Math.Round(_width * _zoom)), Math.Max(1, (int)Math.Round(_height * _zoom)));
         _viewport.AutoScrollPosition = new Point(Math.Max(0, (int)Math.Round(centerX * _zoom - anchor.X)),
             Math.Max(0, (int)Math.Round(centerY * _zoom - anchor.Y)));
+        PositionAreaOverlay();
     }
 
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        SetPeek(false);
+        SetPeek(_showOnStart);
+        FitDesktop();
         BeginInvoke(() => { if (!_peek && !IsDisposed) SetPeek(false); });
         Common.WriteState("connecting", null, _width, _height);
         try { Connect(); }
-        catch (Exception ex) { Diagnostics.Failure("host.connect.failed", ex); Fail("connect: " + ex.Message); }
+        catch (Exception ex)
+        {
+            Diagnostics.Failure("host.connect.failed", ex);
+            if (_peek) { RemoveAutostart(); Common.WriteState("error", ex.Message, _width, _height); ShowProblem("Could not connect BgDesk", ex.Message); }
+            else Fail("connect: " + ex.Message);
+        }
     }
 
     void Connect()
@@ -307,7 +319,15 @@ public sealed class HostForm : Form, IMsTscAxEvents
             try
             {
                 using var client = new AgentClient();
-                if ((int?)client.Call(new System.Text.Json.Nodes.JsonObject { ["op"] = "ping" }, 300)["session"] != (int)id) return;
+                var ping = client.Call(new JsonObject { ["op"] = "ping" }, 300);
+                if ((int?)ping["session"] != (int)id) return;
+                if (_applyPending && (int?)ping["width"] == _width && (int?)ping["height"] == _height
+                    && DisplaySettings.Preset(_width, _height) is { } selected)
+                {
+                    var settings = DisplaySettings.Read();
+                    if (settings.Pending == selected) Try(() => DisplaySettings.Write(new(selected, null)));
+                }
+                if ((string?)ping["restartToken"] is { Length: > 0 } token) ScheduleNoticeAcknowledgement(token);
             }
             catch { return; }
             poll.Stop();
@@ -357,7 +377,14 @@ public sealed class HostForm : Form, IMsTscAxEvents
             text = $"{(string)rdp.GetErrorDescription((uint)discReason, (uint)ext)} (reason {discReason}, extended {ext})";
         }
         catch { text = $"reason {discReason}"; }
-        if (_loggedIn) { Common.WriteState("disconnected", text, _width, _height); Quit(); }
+        if (_sessionAction) { Common.WriteState("disconnected", text, _width, _height); Quit(); }
+        else if (_peek)
+        {
+            _loggedIn = false;
+            Common.WriteState("disconnected", text, _width, _height);
+            BeginInvoke(() => { if (!_closing && _peek) ShowProblem("BgDesk disconnected", text + " Use Desktop → Reconnect viewer to retry."); });
+        }
+        else if (_loggedIn) { Common.WriteState("disconnected", text, _width, _height); Quit(); }
         else
         {
             // Forget saved credentials only when Remote Desktop actually reports a logon failure.
@@ -366,7 +393,12 @@ public sealed class HostForm : Form, IMsTscAxEvents
         }
     }
 
-    public void OnFatalError(int errorCode) { Diagnostics.Info("host.fatal.code", errorCode); Fail($"fatal error {errorCode}"); }
+    public void OnFatalError(int errorCode)
+    {
+        Diagnostics.Info("host.fatal.code", errorCode);
+        if (_peek && !_sessionAction) { _loggedIn = false; Common.WriteState("error", $"fatal error {errorCode}", _width, _height); ShowProblem("BgDesk connection failed", $"Windows reported error {errorCode}. Use Desktop → Reconnect viewer to retry."); }
+        else Fail($"fatal error {errorCode}");
+    }
 
     // A notice from the logon, not necessarily a failure (for example, having to wait for an earlier
     // session to finish logging off). A real failure ends in OnDisconnected.
@@ -425,6 +457,7 @@ public sealed class HostForm : Form, IMsTscAxEvents
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        DisposeDesktopMenu();
         StopMouseHook();
         _tray.Dispose();
         _trayIcon.Dispose();

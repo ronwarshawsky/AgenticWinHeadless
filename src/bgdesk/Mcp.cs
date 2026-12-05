@@ -162,6 +162,7 @@ static class Mcp
         if (tracked is not null) Diagnostics.Info(tracked + ".start");
         System.Diagnostics.Process? windowSource = null;
         var windowOpened = false;
+        var areaReserved = false;
         try
         {
             if (name == "get_skill") return Text(Skill.Text());
@@ -180,6 +181,17 @@ static class Mcp
                 using var target = System.Diagnostics.Process.GetProcessById(pid);
                 if (target.HasExited) throw new InvalidOperationException("The selected process exited");
                 q["start_time"] = target.StartTime.ToUniversalTime().Ticks;
+            }
+            if (name is "open_window_view" or "close_window_view")
+            {
+                var reservation = Client.Call(new JsonObject { ["op"] = "area.begin", ["layer"] = LayerKey }, retryOnDisconnect: false);
+                if ((bool?)reservation["ok"] == true)
+                {
+                    if (reservation["held"] is not null) return Text((string)reservation["notice"]!);
+                    areaReserved = true;
+                }
+                else if (!((string?)reservation["error"] ?? "").Contains("unknown op", StringComparison.OrdinalIgnoreCase))
+                    Program.Check(reservation);
             }
             if (name == "open_window_view")
             {
@@ -207,6 +219,8 @@ static class Mcp
                     windowSource.StandardInput.Close();
                 }
                 q["source"] = source;
+                q["source_pid"] = windowSource.Id;
+                q["source_start"] = windowSource.StartTime.ToUniversalTime().Ticks;
             }
             // Each MCP server process is one agent and works on its own layer, which the agent side
             // creates on first use and removes when this connection ends.
@@ -220,17 +234,18 @@ static class Mcp
             {
                 Desktop.EnsureUp();
                 if (name != "desktop_stop")
-                    Program.Check(Client.Call(new JsonObject { ["op"] = "windows", ["layer"] = LayerKey, ["owner"] = true }));
+                    Program.Check(Client.Call(new JsonObject { ["op"] = "windows", ["layer"] = LayerKey, ["owner"] = true }, retryOnDisconnect: !areaReserved));
                 else
                 {
-                    Program.Check(Client.Call(q));
+                    var stopped = Program.Check(Client.Call(q, retryOnDisconnect: false));
+                    if (stopped["held"] is not null) return Text((string)stopped["notice"]!);
                     foreach (var helper in WindowSources.Values) helper.Dispose();
                     WindowSources.Clear();
                     return Text("layer closed");
                 }
             }
             finally { DesktopLifecycle.Leave(lifecycleGate); }
-            var response = Client.Call(q);
+            var response = Client.Call(q, retryOnDisconnect: !areaReserved);
             if (name == "open_console_view" && response["attach_error"] is not null)
             {
                 var pid = (int)q["pid"]!;
@@ -250,6 +265,9 @@ static class Mcp
                 catch { relay.Dispose(); throw; }
             }
             var r = Program.Check(response);
+            // A held operation was not executed. In particular, do not dispose or kill a
+            // window source when a close request was held by the user or a reset.
+            if (r["held"] is not null) return Text((string)r["notice"]!);
             if (name == "close_window_view")
             {
                 var viewerPid = (int)args["viewer_pid"]!;
@@ -261,10 +279,10 @@ static class Mcp
                     throw new TimeoutException("Window view closed, but restoration timed out; the recovery helper was asked to restore it");
                 }
                 if (helper.ExitCode != 0) throw new IOException("Window view closed, but the source helper reported a restoration error");
+                if (areaReserved)
+                    Program.Check(Client.Call(new JsonObject { ["op"] = "area.view-confirmed", ["layer"] = LayerKey, ["viewer_pid"] = viewerPid }, retryOnDisconnect: false));
             }
             if (name == "desktop_stop") return Text("layer closed");
-            // The user has this layer, or worked in it since the agent last looked: nothing was done, and that is said plainly (it is not a failure).
-            if (r["held"] is not null) return Text((string)r["notice"]!);
             if (name == "ask_user") return Text((string)r["note"]!);
 
             switch (name)
@@ -274,7 +292,7 @@ static class Mcp
                     {
                         ["content"] = new JsonArray(
                             new JsonObject { ["type"] = "image", ["data"] = (string)r["png"]!, ["mimeType"] = "image/png" },
-                            new JsonObject { ["type"] = "text", ["text"] = $"{r["width"]}x{r["height"]}, pointer at {r["cursor"]!.ToJsonString()}" }),
+                            new JsonObject { ["type"] = "text", ["text"] = ((string?)r["notice"] is { } screenshotNotice ? screenshotNotice + " " : "") + $"{r["width"]}x{r["height"]}, pointer at {r["cursor"]!.ToJsonString()}" }),
                         ["isError"] = false,
                     };
                 case "list_windows":
@@ -320,6 +338,8 @@ static class Mcp
                 if (!windowOpened) { try { if (!windowSource.HasExited) windowSource.Kill(); } catch (InvalidOperationException) { } }
                 if (!windowOpened) windowSource.Dispose();
             }
+            if (areaReserved)
+                try { Client.Call(new JsonObject { ["op"] = "area.end", ["layer"] = LayerKey }, retryOnDisconnect: false); } catch { }
         }
     }
 }

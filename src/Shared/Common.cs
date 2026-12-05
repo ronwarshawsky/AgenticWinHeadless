@@ -135,7 +135,7 @@ public sealed class AgentClient : IDisposable
         _writer = new StreamWriter(p, utf8) { AutoFlush = true, NewLine = "\n" };
     }
 
-    public JsonObject Call(JsonObject request, int connectTimeoutMs = 2000)
+    public JsonObject Call(JsonObject request, int connectTimeoutMs = 2000, bool retryOnDisconnect = true)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -146,7 +146,8 @@ public sealed class AgentClient : IDisposable
                 var line = _reader!.ReadLine() ?? throw new IOException("agent closed the pipe");
                 return (JsonObject)JsonNode.Parse(line)!;
             }
-            catch (IOException) when (attempt == 0) { Reset(); }
+            catch (IOException) when (attempt == 0 && retryOnDisconnect) { Reset(); }
+            catch (IOException) { Reset(); throw; }
         }
     }
 

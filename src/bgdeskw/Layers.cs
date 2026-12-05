@@ -58,6 +58,8 @@ sealed class Layer
     public IntPtr LastForeground { get; set; }
     /// <summary>Viewer processes launched for this layer, keyed by PID and process start time.</summary>
     public Dictionary<int, long> WindowViewProcesses { get; } = [];
+    public Dictionary<int, (int Pid, long Start)> WindowViewSources { get; } = [];
+    public Dictionary<int, System.Diagnostics.Process> WindowViewSourceHandles { get; } = [];
 
     /// <summary>Where this layer's menu was, when it kept it open too long and another layer's turn closed it.</summary>
     public Rectangle? LostMenu { get; set; }
@@ -125,16 +127,39 @@ static partial class Layers
     /// </summary>
     static List<Rectangle> LayOutTiles()
     {
+        var tiles = DesktopLayout.Slots(Screen.PrimaryScreen!.Bounds);
+        return tiles.Count == 0 ? [Screen.PrimaryScreen.WorkingArea] : tiles;
+    }
+
+    internal static void ValidateDisplayLayout(int width, int height)
+    {
+        if (DisplaySettings.Preset(width, height) is null) throw new ArgumentException("Unsupported desktop resolution.");
         var screen = Screen.PrimaryScreen!.Bounds;
-        int w = Common.TileWidth, h = Common.TileHeight, gap = Common.TileGap;
-        var columns = (screen.Width - gap) / (w + gap);
-        var rows = (screen.Height - Common.TaskbarAllowance - gap) / (h + gap);
-        if (columns < 1 || rows < 1) return [Screen.PrimaryScreen.WorkingArea];
-        var tiles = new List<Rectangle>();
-        for (var row = 0; row < rows; row++)
-            for (var column = 0; column < columns; column++)
-                tiles.Add(new Rectangle(screen.X + gap + column * (w + gap), screen.Y + gap + row * (h + gap), w, h));
-        return tiles.Take(Common.TileColumns * Common.TileRows).ToList();
+        var next = DesktopLayout.Slots(new Rectangle(screen.X, screen.Y, width, height));
+        List<Layer> occupied;
+        lock (Gate)
+        {
+            occupied = All.Values.ToList();
+            if (!DesktopLayout.Preserves(occupied.Select(layer => (layer.Slot, layer.Tile)), next))
+                throw new InvalidOperationException("This resolution would move an occupied work area. Close the affected areas and retry.");
+        }
+        lock (ControlLock)
+            if (occupied.Any(layer => layer.ActiveUserActions != 0 || layer.UserButtonDown is not null))
+                throw new InvalidOperationException("A user input is still in progress. Finish it before changing resolution.");
+    }
+
+    internal static void CommitDisplayLayout(int width, int height)
+    {
+        var screen = Screen.PrimaryScreen!.Bounds;
+        if (screen.Width != width || screen.Height != height) throw new InvalidOperationException("Windows has not confirmed the requested desktop resolution.");
+        var next = DesktopLayout.Slots(screen);
+        lock (Gate)
+        {
+            if (!DesktopLayout.Preserves(All.Values.Select(layer => (layer.Slot, layer.Tile)), next))
+                throw new InvalidOperationException("The active work areas no longer fit the desktop.");
+            Slots.Clear(); Slots.AddRange(next);
+            foreach (var layer in All.Values) AreaLifecycle.DisplayChanged(layer.Key);
+        }
     }
 
     /// <summary>The tiles and jobs of the layers that exist, for the containment thread, which must not wait for <see cref="Gate"/>.</summary>
@@ -564,6 +589,99 @@ static partial class Layers
 
     static readonly Dictionary<string, object> Owners = [];
 
+    /// <summary>Operator-requested cleanup, with the area lifecycle exclusively held by the caller.</summary>
+    public static void ManageArea(string key, bool reset)
+    {
+        var layer = Peek(key) ?? throw new KeyNotFoundException("This work area is no longer available.");
+        AreaLifecycle.Changed(key, "The user changed your work area; its screen may have changed.");
+        try
+        {
+            ReleaseControl(key, null, "area closed");
+            WindowView.CloseForArea(layer);
+            CloseExternalAreaWindows(layer);
+            if (!TerminateJobObject(layer.Job, 0))
+                throw new InvalidOperationException("Could not stop the area's applications; the area was retained.");
+            var until = Environment.TickCount64 + 5000;
+            while (true)
+            {
+                if (!QueryInformationJobObject(layer.Job, 1, out var accounting, (uint)Marshal.SizeOf<JobAccounting>(), IntPtr.Zero))
+                    throw new InvalidOperationException("Could not verify that the area's applications stopped; the area was retained.");
+                if (accounting.ActiveProcesses == 0) break;
+                if (Environment.TickCount64 >= until) throw new TimeoutException("The area's applications have not stopped; the area was retained.");
+                Thread.Sleep(50);
+            }
+            CloseExternalAreaWindows(layer);
+            // Create the replacement before publishing it, so another agent cannot take the
+            // just-freed slot between removal and reset.
+            var replacement = reset ? CreateAt(key, layer.Slot) : null;
+            Enter(key, ignoreHold: true);
+            try { ReleaseNow(key, null, verified: true, replacement); }
+            finally { Exit(null); }
+            AreaLifecycle.Changed(key, reset ? "The user reset your work area." : "The user closed your work area; a fresh area has been created.");
+        }
+        catch { AreaLifecycle.Failed(key); throw; }
+    }
+
+    // Shell and Store windows may share a process with other tiles. Close only windows
+    // known to this area, and wait for them instead of killing the shared process.
+    static void CloseExternalAreaWindows(Layer layer)
+    {
+        var pending = new List<(IntPtr Window, uint Pid)>();
+        var shell = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "explorer", "bgdeskw", "TextInputHost", "ctfmon", "SearchHost", "StartMenuExperienceHost", "ShellExperienceHost", "ShellHost", "LockApp", "Widgets" };
+        string? problem = null;
+        EnumWindows((window, _) =>
+        {
+            if (!IsWindowVisible(window)) return true;
+            var frame = Virtual.FrameOf(window);
+            var knownOwner = Containment.KnownOwnerOf(window);
+            if (!frame.IntersectsWith(layer.Tile) && knownOwner != layer.Key) return true;
+            // Whole-screen overlays are not owned by an individual area.
+            if (knownOwner != layer.Key && (frame.Width > layer.Tile.Width + 2 * Common.TileGap || frame.Height > layer.Tile.Height + 2 * Common.TileGap)) return true;
+            GetWindowThreadProcessId(window, out var pid);
+            string process;
+            try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); process = p.ProcessName; }
+            catch (ArgumentException) { return true; } // The window's process exited during enumeration.
+            catch { problem = "Could not identify a window in the work area."; return false; }
+            var explorerWindow = process.Equals("explorer", StringComparison.OrdinalIgnoreCase) && Virtual.ClassOf(window) is "CabinetWClass" or "OperationStatusWindow" or "#32770";
+            if (!explorerWindow && shell.Contains(process)) return true;
+            if (Containment.InAnyJob(window, out var jobOwner))
+            {
+                if (jobOwner != layer.Key) problem = "A window owned by another work area overlaps this area.";
+                return problem is null;
+            }
+            if (knownOwner != layer.Key)
+            {
+                problem = "A window in this area has uncertain ownership. Close or move it before retrying.";
+                return false;
+            }
+            pending.Add((window, pid));
+            return true;
+        }, IntPtr.Zero);
+        if (problem is not null) throw new InvalidOperationException(problem);
+        foreach (var item in pending)
+        {
+            GetWindowThreadProcessId(item.Window, out var pid);
+            if (pid != item.Pid) throw new InvalidOperationException("A window changed while cleanup was in progress; retry.");
+            if (!PostMessage(item.Window, 0x0010, IntPtr.Zero, IntPtr.Zero)) throw new InvalidOperationException("A shared application window could not be asked to close.");
+        }
+        var until = Environment.TickCount64 + 5000;
+        while (pending.Any(item => IsWindow(item.Window) && GetWindowThreadProcessId(item.Window, out var pid) != 0 && pid == item.Pid))
+        {
+            if (Environment.TickCount64 >= until) throw new TimeoutException("A shared application window is still open; close it and retry.");
+            Thread.Sleep(50);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JobAccounting
+    {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out JobAccounting info, uint length, IntPtr returnedLength);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+
     /// <summary>
     /// Closes everything started on the layer and frees its tile. With an owner given, only when that owner
     /// still holds the layer.
@@ -575,27 +693,35 @@ static partial class Layers
         finally { Exit(null); }
     }
 
-    static void ReleaseNow(string key, object? owner)
+    static void ReleaseNow(string key, object? owner, bool verified = false, Layer? replacement = null)
     {
         Layer? layer;
         lock (Gate)
         {
             if (owner is not null && Owners.TryGetValue(key, out var current) && !ReferenceEquals(current, owner)) return;
+            Owners.TryGetValue(key, out var previousOwner);
             Owners.Remove(key);
             if (!All.Remove(key, out layer)) return;
             if (_holder == key) _holder = null;
             if (_active == layer) _active = null;
             Tiles.TryRemove(key, out _);
             Activities.TryRemove(key, out _);
+            if (replacement is not null)
+            {
+                All[key] = replacement;
+                Tiles[key] = (replacement.Tile, replacement.Job);
+                if (previousOwner is not null) Owners[key] = previousOwner;
+            }
         }
         ForgetControl(layer);
         Workplace.Forget(key);
+        WindowView.Forget(layer);
         // The rest takes a moment and is done without the lock, so other agents are not held up.
-        TerminateJobObject(layer.Job, 0);
+        if (!verified) TerminateJobObject(layer.Job, 0);
         CloseHandle(layer.Job);
         // Windows that Windows itself made for the layer (folders, Store apps) are not in the job; close what
         // is left in the tile. The processes behind them may serve other tiles, so they stay.
-        try { CloseAppWindows(layer.Tile); } catch { }
+        if (!verified) { try { CloseAppWindows(layer.Tile); } catch { } }
         Containment.Forget(key);
         layer.StopWorker();
     }
@@ -605,10 +731,18 @@ static partial class Layers
         if (All.Count >= Slots.Count) throw new InvalidOperationException($"all {Slots.Count} layers are in use");
         // Slots are reused, so per-layer data such as browser profiles does not pile up.
         var slot = Enumerable.Range(0, Slots.Count).First(n => All.Values.All(l => l.Slot != n));
-        var layer = new Layer { Key = key, Slot = slot, Tile = Slots[slot], Job = CreateJobObject(IntPtr.Zero, null) };
-        layer.StartWorker();
+        var layer = CreateAt(key, slot);
         Tiles[key] = (layer.Tile, layer.Job);
         return layer;
+    }
+
+    static Layer CreateAt(string key, int slot)
+    {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not create the work area's job.");
+        var layer = new Layer { Key = key, Slot = slot, Tile = Slots[slot], Job = job };
+        try { layer.StartWorker(); return layer; }
+        catch { CloseHandle(job); throw; }
     }
 
     /// <summary>Asks every application window in the tile to close. The shell's own windows stay.</summary>

@@ -109,10 +109,21 @@ static class Workplace
 
     public static JsonObject Handle(string op, JsonObject q)
     {
+        using var area = op is "workplace.control" or "workplace.input" ? AreaLifecycle.Enter(Key(q)) : null;
         switch (op)
         {
+            case "workplace.reconnect-pending":
+                var pending = AreaLifecycle.PendingReconnectKeys();
+                return new JsonObject { ["all"] = pending.All, ["keys"] = new JsonArray(pending.Keys.Select(key => (JsonNode?)JsonValue.Create(key)).ToArray()) };
+            case "workplace.manage":
+                var key = Key(q);
+                var action = (string?)q["action"];
+                if (action is not ("close" or "reset")) throw new ArgumentException("unknown area action");
+                using (AreaLifecycle.Enter(key, exclusive: true)) Layers.ManageArea(key, action == "reset");
+                return new JsonObject();
             case "workplace.layers":
-                return new JsonObject { ["layers"] = Layers.Overview(), ["canvas"] = new JsonArray(Common.CanvasWidth, Common.CanvasHeight) };
+                var screen = Screen.PrimaryScreen!.Bounds;
+                return new JsonObject { ["layers"] = Layers.Overview(), ["canvas"] = new JsonArray(screen.Width, screen.Height) };
             case "workplace.frame":
                 return FrameOf(q);
             case "workplace.windows":

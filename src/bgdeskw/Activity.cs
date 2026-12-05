@@ -167,6 +167,7 @@ static partial class Layers
                 ["last"] = last?.Summary,
                 ["lastAgoMs"] = last is null ? null : ago,
                 ["hasKeyboard"] = front == layer.Key,
+                ["cleanupFailed"] = AreaLifecycle.NeedsRecovery(layer.Key),
             };
             foreach (var (name, value) in Layers.ControlInfo(layer)) info[name] = value?.DeepClone();
             list.Add(info);

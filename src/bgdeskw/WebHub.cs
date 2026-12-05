@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.WebSockets;
 using System.Reflection;
@@ -103,7 +104,7 @@ static class WebHub
             if (request.HttpMethod != "GET") { Reply(ctx, 405, "method not allowed"); return; }
 
             if (path == "/ws") { await Socket(ctx); return; }
-            if (path == "/api/state") { Json(ctx, State()); return; }
+            if (path == "/api/state") { Json(ctx, await State()); return; }
             if (path.StartsWith("/api/layer/", StringComparison.Ordinal))
             {
                 var parts = path["/api/layer/".Length..].Split('/');
@@ -162,15 +163,40 @@ static class WebHub
         }
     }
 
-    static JsonObject State()
+    static async Task<JsonObject> State()
     {
-        var layers = Ask(new JsonObject { ["op"] = "workplace.layers" });
+        JsonObject? layers = null, ping = null;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var pipe = new NamedPipeClientStream(".", Common.AgentPipe, PipeDirection.InOut,
+                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            await pipe.ConnectAsync(timeout.Token);
+            using var reader = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
+            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
+            async Task<JsonObject> Query(string op)
+            {
+                await writer.WriteLineAsync(new JsonObject { ["op"] = op }.ToJsonString().AsMemory(), timeout.Token);
+                return JsonNode.Parse(await reader.ReadLineAsync(timeout.Token) ?? "")?.AsObject()
+                    ?? throw new IOException("Invalid agent response");
+            }
+            layers = await Query("workplace.layers");
+            ping = await Query("ping");
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or UnauthorizedAccessException
+            or InvalidOperationException or System.Text.Json.JsonException) { }
+        var host = Common.ReadState();
+        var childKnown = Common.WTSGetChildSessionId(out var child);
+        var ready = WorkplaceReadiness.IsReady((bool?)layers?["ok"] == true, (bool?)ping?["ok"] == true,
+            Common.HostAlive(host), (int?)host?["pid"], Environment.ProcessId, (string?)host?["state"],
+            childKnown, child, (int?)ping?["session"]);
         return new JsonObject
         {
-            ["agent"] = (bool?)layers["ok"] == true,
-            ["layers"] = layers["layers"]?.DeepClone(),
-            ["canvas"] = layers["canvas"]?.DeepClone(),
-            ["host"] = (string?)Common.ReadState()?["state"],
+            ["agent"] = (bool?)layers?["ok"] == true,
+            ["layers"] = layers?["layers"]?.DeepClone(),
+            ["canvas"] = layers?["canvas"]?.DeepClone(),
+            ["host"] = (string?)host?["state"],
+            ["ready"] = ready,
         };
     }
 
@@ -230,13 +256,25 @@ static class WebHub
                                 case "dismiss":
                                     reply = agent.Call(new JsonObject { ["op"] = "workplace.control", ["layer"] = layer, ["viewer"] = viewer, ["action"] = "dismiss" }, 500);
                                     break;
+                                case "close-area" or "reset-area":
+                                    reply = agent.Call(new JsonObject { ["op"] = "workplace.manage", ["layer"] = layer, ["action"] = type == "close-area" ? "close" : "reset" }, 500, retryOnDisconnect: false);
+                                    if ((bool?)reply["ok"] == true) lock (held) held.Remove(layer);
+                                    break;
+                                case "shutdown":
+                                    reply = agent.Call(new JsonObject { ["op"] = "logoff" }, 500, retryOnDisconnect: false);
+                                    break;
                                 default:
                                     m["op"] = "workplace.input"; m["viewer"] = viewer;
                                     reply = agent.Call(m, 500);
                                     break;
                             }
                         }
-                        catch (Exception ex) { reply = new JsonObject { ["ok"] = false, ["error"] = ex.Message }; }
+                        catch (Exception ex)
+                        {
+                            reply = new JsonObject { ["ok"] = false, ["error"] = ex.Message };
+                            if ((type is "close-area" or "reset-area" or "shutdown") && (ex is IOException or TimeoutException))
+                                reply["uncertain"] = true;
+                        }
                         // A reply for each input would be a flood (pointer moves come many times a second); the page hears about failures, and about any input that asks.
                         var ok = reply["ok"] is JsonValue okv && okv.TryGetValue<bool>(out var okb) && okb;
                         var wantsAck = m["ack"] is JsonValue av && av.TryGetValue<bool>(out var ab) && ab;
@@ -245,6 +283,7 @@ static class WebHub
                         {
                             ["type"] = "ack", ["id"] = id, ["kind"] = type, ["layer"] = layer,
                             ["ok"] = ok, ["error"] = reply["error"]?.DeepClone(), ["route"] = reply["route"]?.DeepClone(),
+                            ["uncertain"] = reply["uncertain"]?.DeepClone(),
                             ["taken"] = reply["taken"]?.DeepClone(), ["holder"] = reply["holder"]?.DeepClone(), ["ms"] = (int)(Environment.TickCount64 - started),
                         }.ToJsonString());
                         wake.Set();
@@ -296,9 +335,19 @@ static class WebHub
                                     }
                                     wake.Set();
                                     break;
-                                case "take" or "release" or "dismiss" or "input":
+                                case "take" or "release" or "dismiss" or "input" or "close-area" or "reset-area":
                                     if (m!["layer"] is JsonValue lv && lv.TryGetValue<string>(out _) && !inbox.TryAdd(m))
-                                        outbox.TryAdd("{\"type\":\"ack\",\"ok\":false,\"error\":\"too many inputs waiting\"}");
+                                    {
+                                        outbox.TryAdd(new JsonObject { ["type"] = "ack", ["id"] = m["id"]?.DeepClone(), ["kind"] = m["type"]?.DeepClone(), ["ok"] = false, ["error"] = "too many inputs waiting" }.ToJsonString());
+                                        wake.Set();
+                                    }
+                                    break;
+                                case "shutdown":
+                                    if (!inbox.TryAdd(m!))
+                                    {
+                                        outbox.TryAdd(new JsonObject { ["type"] = "ack", ["id"] = m!["id"]?.DeepClone(), ["kind"] = "shutdown", ["ok"] = false, ["error"] = "too many inputs waiting" }.ToJsonString());
+                                        wake.Set();
+                                    }
                                     break;
                             }
                         }

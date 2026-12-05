@@ -114,7 +114,7 @@ internal sealed class WindowView : Form
         catch (Exception error) { if (!IsDisposed) { _inputError = true; _status.Text = "Input unavailable: " + error.Message; } }
     }
 
-    internal static JsonObject Open(Layer layer, string sourcePipe, int pid)
+    internal static JsonObject Open(Layer layer, string sourcePipe, int pid, int? sourcePid = null, long? sourceStart = null)
     {
         if (!sourcePipe.StartsWith("bgdesk-window-source-", StringComparison.Ordinal) ||
             !Guid.TryParseExact(sourcePipe["bgdesk-window-source-".Length..], "N", out _)) throw new ArgumentException("Invalid source pipe");
@@ -135,6 +135,23 @@ internal sealed class WindowView : Form
             if ((bool?)response["ready"] != true || note is not null) throw new IOException(note ?? "Window viewer did not open");
             using var viewer = Process.GetProcessById(viewerPid);
             layer.WindowViewProcesses[viewerPid] = viewer.StartTime.ToUniversalTime().Ticks;
+            if (sourcePid is > 0 && sourceStart is > 0)
+            {
+                layer.WindowViewSources[viewerPid] = (sourcePid.Value, sourceStart.Value);
+                Process? helper = null;
+                try
+                {
+                    helper = Process.GetProcessById(sourcePid.Value);
+                    if (helper.StartTime.ToUniversalTime().Ticks == sourceStart.Value)
+                    {
+                        _ = helper.Handle;
+                        layer.WindowViewSourceHandles[viewerPid] = helper;
+                        helper = null;
+                    }
+                }
+                catch (Exception sourceError) { Diagnostics.Debug("window.source.handle.unavailable", sourceError.HResult); }
+                finally { helper?.Dispose(); }
+            }
             return new JsonObject { ["pid"] = viewerPid };
         }
         catch (OperationCanceledException) { throw new TimeoutException("Window viewer did not start"); }
@@ -185,6 +202,56 @@ internal sealed class WindowView : Form
         if (!process.WaitForExit(10000)) throw new TimeoutException("Window view did not close");
         layer.WindowViewProcesses.Remove(pid);
         return new JsonObject();
+    }
+
+    internal static void ConfirmRestored(Layer layer, int pid)
+    {
+        layer.WindowViewSources.Remove(pid);
+        if (layer.WindowViewSourceHandles.Remove(pid, out var helper)) helper.Dispose();
+    }
+
+    internal static void Forget(Layer layer)
+    {
+        foreach (var helper in layer.WindowViewSourceHandles.Values) helper.Dispose();
+        layer.WindowViewSourceHandles.Clear();
+        layer.WindowViewSources.Clear();
+    }
+
+    // The helper is in the regular desktop session. Keep a process handle open until
+    // it exits so that a successful return includes its window-restoration result.
+    internal static void CloseForArea(Layer layer)
+    {
+        foreach (var pid in layer.WindowViewProcesses.Keys.Union(layer.WindowViewSources.Keys).ToArray())
+        {
+            if (!layer.WindowViewSources.TryGetValue(pid, out var source))
+                throw new InvalidOperationException("Close the handed-off window view first; its restoration cannot be verified here.");
+            var stored = layer.WindowViewSourceHandles.TryGetValue(pid, out var helper);
+            if (!stored) helper = Process.GetProcessById(source.Pid);
+            try
+            {
+                if (helper!.StartTime.ToUniversalTime().Ticks != source.Start)
+                    throw new InvalidOperationException("The window source helper changed; inspect the original window first.");
+                _ = helper.Handle;
+                if (!stored) { layer.WindowViewSourceHandles[pid] = helper; stored = true; }
+                if (layer.WindowViewProcesses.TryGetValue(pid, out var viewerStart))
+                {
+                    var running = false;
+                    try
+                    {
+                        using var viewer = Process.GetProcessById(pid);
+                        running = !viewer.HasExited && viewer.StartTime.ToUniversalTime().Ticks == viewerStart;
+                    }
+                    catch (ArgumentException) { }
+                    catch (InvalidOperationException) { }
+                    if (running) Close(layer, pid);
+                    else layer.WindowViewProcesses.Remove(pid);
+                }
+                if (!helper.WaitForExit(10000) || helper.ExitCode != 0)
+                    throw new IOException("The original window's restoration was not confirmed.");
+                ConfirmRestored(layer, pid);
+            }
+            finally { if (!stored) helper?.Dispose(); }
+        }
     }
 
     internal static bool Owns(Layer layer, IntPtr window)

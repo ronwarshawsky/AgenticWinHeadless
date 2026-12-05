@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\UpdateReconnectFixture\UpdateReconnectFixture.csproj" Aliases="fixture" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.10.0-preview-24080-01" />
     <PackageReference Include="MSTest.TestAdapter" Version="3.1.1" />
@@ -18,12 +19,22 @@
     <None Include="window-view.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="window-native-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="start-browser-source.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\bgdesk-update\start-agent-in-session.ps1" Link="start-agent-in-session.ps1" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\src\bgdesk\ConsoleRelay.cs" Link="ConsoleRelay.cs" />
     <Compile Include="..\..\src\bgdesk\Install.cs" Link="Install.cs" />
     <Compile Include="..\..\src\bgdeskw\StartupEntries.cs" Link="StartupEntries.cs" />
     <Compile Include="..\..\src\bgdeskw\CredentialFailure.cs" Link="CredentialFailure.cs" />
+    <Compile Include="..\..\src\bgdeskw\AreaLifecycle.cs" Link="AreaLifecycle.cs" />
+    <Compile Include="..\..\src\bgdeskw\LayoutLifecycle.cs" Link="LayoutLifecycle.cs" />
+    <Compile Include="..\..\src\bgdeskw\WorkplaceReadiness.cs" Link="WorkplaceReadiness.cs" />
+    <Compile Include="..\..\src\bgdesk-update\ProcessInspection.cs" Link="ProcessInspection.cs" />
+    <Compile Include="..\..\src\bgdesk-update\UpdateFileSwap.cs" Link="UpdateFileSwap.cs" />
     <Compile Include="..\..\src\bgdesk\AgentSession.cs" Link="AgentSession.cs" />
     <Compile Include="..\..\src\Shared\Common.cs" Link="Common.cs" />
+    <Compile Include="..\..\src\Shared\DisplaySettings.cs" Link="DisplaySettings.cs" />
+    <Compile Include="..\..\src\Shared\DesktopLayout.cs" Link="DesktopLayout.cs" />
+    <Compile Include="..\..\src\Shared\RestartNotice.cs" Link="RestartNotice.cs" />
+    <Compile Include="..\..\src\Shared\ChildSession.cs" Link="ChildSession.cs" />
     <Compile Include="..\..\src\Shared\Diagnostics.cs" Link="Diagnostics.cs" />
     <Compile Include="..\..\src\Shared\DesktopLifecycle.cs" Link="DesktopLifecycle.cs" />
   </ItemGroup>

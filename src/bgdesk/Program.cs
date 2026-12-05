@@ -204,14 +204,19 @@ static class Desktop
         previousAttempt = Diagnostics.SetAttempt(Guid.NewGuid().ToString("N"));
         starting = true;
         Diagnostics.Info("desktop.ensure.start");
-        if (width <= 0 || height <= 0) (width, height) = (Common.CanvasWidth, Common.CanvasHeight);
+        var childKnown = Common.WTSGetChildSessionId(out var childId);
+        var childExists = !childKnown || childId != uint.MaxValue && (!ChildSession.TryExists((int)childId, out var present) || present);
+        var display = DisplaySettings.Read();
+        var previous = Common.ReadState();
+        var startup = DisplaySettings.Startup(display, childExists, (int?)previous?["width"] ?? 0, (int?)previous?["height"] ?? 0, width, height);
+        (width, height) = (startup.Width, startup.Height);
 
         if (!Common.WTSIsChildSessionsEnabled(out var enabled) || !enabled)
             throw new InvalidOperationException("Windows child sessions are not enabled. Run `agenticwinheadless enable` once from an elevated terminal.");
 
         // The agent can outlive its host (the session is then disconnected and has no display), so a reachable
         // agent is not enough. Starting the host again reconnects to the same session with its apps intact.
-        if (!Common.HostAlive(Common.ReadState())) StartHost(width, height);
+        if (!Common.HostAlive(Common.ReadState())) StartHost(width, height, startup.ApplyPending);
 
         var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
         DateTime? silentSince = null;
@@ -241,7 +246,7 @@ static class Desktop
         throw new TimeoutException($"agent desktop not ready after {timeoutSec}s (host state: {(string?)Common.ReadState()?["state"] ?? "none"})");
     }
 
-    static void StartHost(int width, int height)
+    static void StartHost(int width, int height, bool applyPending = false)
     {
         Diagnostics.Info("host.start.requested");
         // Reconnect through the host; WTS may deny queries for a child still at sign-in.
@@ -253,7 +258,7 @@ static class Desktop
         // Started through a short-lived cmd so the host is not our child: a client that kills its MCP
         // server's process tree must not take the desktop down. Shell-execute keeps it from inheriting
         // our stdio handles, which an MCP client would otherwise wait on.
-        using var launcher = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c start \"\" \"{exe}\" host {width} {height} {Diagnostics.CurrentAttempt}")
+        using var launcher = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c start \"\" \"{exe}\" host {width} {height} {Diagnostics.CurrentAttempt}{(applyPending ? " --apply-pending" : "")}")
         {
             UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
         })!;

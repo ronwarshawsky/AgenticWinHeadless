@@ -10,6 +10,130 @@ namespace BgDesk.Tests;
 [TestClass]
 public class BgDeskControlLiveTests
 {
+    [TestMethod, Timeout(90000)]
+    public async Task ShutdownRequestLogsOffTheDesignatedDisposableSession()
+    {
+        if (Environment.GetEnvironmentVariable("BGDESK_TEST_DISPOSABLE_SESSION") != "1" ||
+            Environment.GetEnvironmentVariable("BGDESK_TEST_ALLOW_SHUTDOWN") != "1")
+            Assert.Inconclusive("Requires an explicitly designated disposable session and BGDESK_TEST_ALLOW_SHUTDOWN=1.");
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        Assert.AreEqual(0, (await Call(exe, "ping"))["layers"]!.AsArray().Count, "The disposable session must start with no work areas.");
+        var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BgDesk-Codex");
+        var host = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(data, "host.json")))!;
+        var port = (int)host["webPort"]!;
+        var token = (await File.ReadAllTextAsync(Path.Combine(data, "web.token"))).Trim();
+        var origin = new Uri($"http://127.0.0.1:{port}/");
+        var cookies = new CookieContainer(); cookies.Add(origin, new Cookie("bgdesk", token));
+        using var socket = new ClientWebSocket();
+        socket.Options.Cookies = cookies;
+        socket.Options.SetRequestHeader("Origin", origin.ToString().TrimEnd('/'));
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        using var client = StartMcp(exe);
+        try
+        {
+            await Initialize(client);
+            var launched = await Tool(client, 2, "launch", new JsonObject { ["command"] = "powershell.exe", ["args"] = "-NoProfile -NoExit -Command \"Write-Output AreaShutdownTest\"" });
+            var match = System.Text.RegularExpressions.Regex.Match((string)launched["content"]![0]!["text"]!, @"pid (\d+)");
+            Assert.IsTrue(match.Success);
+            using var child = Process.GetProcessById(int.Parse(match.Groups[1].Value));
+            await Send(socket, new JsonObject { ["type"] = "shutdown", ["id"] = 20 });
+            var until = DateTime.UtcNow.AddSeconds(30);
+            JsonNode? status = null;
+            while (DateTime.UtcNow < until)
+            {
+                var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, ArgumentList = { "status" } };
+                using var probe = Process.Start(start)!;
+                var output = await probe.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                await probe.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                status = JsonNode.Parse(output);
+                if ((bool?)status?["hostAlive"] == false && (bool?)status?["agentReachable"] == false && status?["childSessionId"] is null) break;
+                await Task.Delay(300);
+            }
+            Assert.AreEqual(false, (bool?)status?["hostAlive"], status?.ToJsonString());
+            Assert.AreEqual(false, (bool?)status?["agentReachable"], status?.ToJsonString());
+            Assert.IsNull(status?["childSessionId"], status?.ToJsonString());
+            Assert.IsTrue(child.HasExited, "The test application's process survived session shutdown.");
+        }
+        finally
+        {
+            try { client.StandardInput.Close(); } catch (IOException) { }
+            try { await client.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch (TimeoutException) { client.Kill(); await client.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod, Timeout(120000)]
+    public async Task OperatorCanResetAndCloseOneAreaWhileAnotherContinues()
+    {
+        if (Environment.GetEnvironmentVariable("BGDESK_TEST_DISPOSABLE_SESSION") != "1")
+            Assert.Inconclusive("Requires an explicitly designated disposable background session running this build.");
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BgDesk-Codex");
+        var host = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(data, "host.json")))!;
+        var port = (int)host["webPort"]!;
+        var token = (await File.ReadAllTextAsync(Path.Combine(data, "web.token"))).Trim();
+        var origin = new Uri($"http://127.0.0.1:{port}/");
+        var cookies = new CookieContainer(); cookies.Add(origin, new Cookie("bgdesk", token));
+        using var socket = new ClientWebSocket();
+        socket.Options.Cookies = cookies;
+        socket.Options.SetRequestHeader("Origin", origin.ToString().TrimEnd('/'));
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        var baseline = (await Call(exe, "ping"))["layers"]!.AsArray().Select(n => (string)n!).ToHashSet();
+        Assert.AreEqual(0, baseline.Count, "The designated test session must have no existing work areas.");
+        using var first = StartMcp(exe);
+        using var second = StartMcp(exe);
+        try
+        {
+            await Initialize(first); await Initialize(second);
+            var a = await Tool(first, 2, "launch", new JsonObject { ["command"] = "powershell.exe", ["args"] = "-NoProfile -NoExit -Command \"Write-Output AreaTestA\"" });
+            var one = (await Call(exe, "ping"))["layers"]!.AsArray().Select(n => (string)n!).Except(baseline).Single();
+            var b = await Tool(second, 2, "launch", new JsonObject { ["command"] = "powershell.exe", ["args"] = "-NoProfile -NoExit -Command \"Write-Output AreaTestB\"" });
+            var two = (await Call(exe, "ping"))["layers"]!.AsArray().Select(n => (string)n!).Except(baseline).Single(k => k != one);
+            static int Pid(JsonObject result)
+            {
+                var text = (string)result["content"]![0]!["text"]!;
+                var match = System.Text.RegularExpressions.Regex.Match(text, @"pid (\d+)");
+                Assert.IsTrue(match.Success, text);
+                return int.Parse(match.Groups[1].Value);
+            }
+            using var childA = Process.GetProcessById(Pid(a));
+            using var childB = Process.GetProcessById(Pid(b));
+
+            await Send(socket, new JsonObject { ["type"] = "reset-area", ["id"] = 10, ["layer"] = one });
+            var reset = await Ack(socket, 10);
+            Assert.AreEqual(true, (bool?)reset["ok"], reset.ToJsonString());
+            Assert.IsTrue(childA.HasExited, "The reset area's process is still alive.");
+            Assert.IsFalse(childB.HasExited, "Reset stopped the other area's process.");
+            var blocked = await Tool(first, 3, "click", new JsonObject { ["x"] = 100, ["y"] = 100 });
+            StringAssert.Contains((string)blocked["content"]![0]!["text"]!, "Take a screenshot");
+            var blockedAgain = await Tool(first, 4, "click", new JsonObject { ["x"] = 100, ["y"] = 100 });
+            StringAssert.Contains((string)blockedAgain["content"]![0]!["text"]!, "Take a screenshot");
+            var shot = await Tool(first, 5, "screenshot", new JsonObject());
+            StringAssert.Contains((string)shot["content"]![1]!["text"]!, "reset");
+            Assert.IsNotNull((await Tool(second, 3, "list_windows", new JsonObject()))["content"]);
+
+            await Send(socket, new JsonObject { ["type"] = "close-area", ["id"] = 11, ["layer"] = one });
+            var close = await Ack(socket, 11);
+            Assert.AreEqual(true, (bool?)close["ok"], close.ToJsonString());
+            Assert.IsFalse((await Call(exe, "ping"))["layers"]!.AsArray().Any(n => (string)n! == one));
+            Assert.IsFalse(childB.HasExited, "Closing one area stopped the other area's process.");
+            var afterClose = await Tool(first, 6, "click", new JsonObject { ["x"] = 100, ["y"] = 100 });
+            StringAssert.Contains((string)afterClose["content"]![0]!["text"]!, "Take a screenshot");
+            Assert.IsTrue((await Call(exe, "ping"))["layers"]!.AsArray().Any(n => (string)n! == one));
+            await Tool(first, 7, "screenshot", new JsonObject());
+            Assert.IsNotNull((await Tool(second, 4, "list_windows", new JsonObject()))["content"]);
+        }
+        finally
+        {
+            foreach (var process in new[] { first, second })
+            {
+                try { process.StandardInput.Close(); } catch (IOException) { }
+                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (TimeoutException) { process.Kill(); await process.WaitForExitAsync(); }
+            }
+        }
+    }
+
     [TestMethod, Timeout(120000)]
     public async Task UserAndAgentActionsDoNotOverlapDuringControlTransfer()
     {

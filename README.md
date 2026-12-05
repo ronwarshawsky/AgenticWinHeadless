@@ -4,6 +4,20 @@ AgenticWinHeadless is independently maintained software derived from [Background
 
 An MCP server and CLI for background Windows computer use, desktop app testing, and GUI automation with Codex, Claude Code, and other AI agents. Agents can capture screenshots and use mouse and keyboard input in shared background work areas.
 
+## What this version adds for you
+
+AgenticWinHeadless builds on the original BgDesk desktop and its support for multiple agents. This fork focuses on working with applications you already have open, recovering from interruptions, and making problems easier to diagnose:
+
+- **Work with an existing application.** In supported cases, an agent can use a background view of a selected window that is already open on your regular desktop. It can also inspect a running console without typing into it. The application stays in its original Windows session; a handed-off window may move off-screen until it is returned.
+- **Use an existing browser session.** With the AgenticWinHeadless extension connected, an agent can select an existing Chrome or Edge tab instead of starting with a fresh browser profile. This can preserve an existing login. Browser handoff is a preview feature and requires setup; supported sites and interactions still need verification.
+- **Recover with clearer safeguards.** Like BgDesk, the desktop can reconnect to an existing child session after the host stops. This fork reports an unavailable agent instead of automatically signing out that session. Recovery still depends on Windows and the state of the session.
+- **See what went wrong.** Read-only status, a timed diagnostic probe, and local logs help distinguish a stopped host from an unreachable agent and provide details for troubleshooting startup failures.
+- **Install and guide agents more easily.** A Windows installer packages the application, and an optional bundled skill gives Codex and Claude Code guidance on using the background desktop.
+
+[Download the 0.1.1 preview MSI for Windows x64](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/download/v0.1.1/AgenticWinHeadless-0.1.1-x64.msi) · [Release notes and SHA-256 checksum](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/v0.1.1)
+
+The installer is unsigned, and clean-machine install and upgrade testing are still outstanding. Agents share the same Windows account and files; work areas are not a security boundary.
+
 > **Development snapshot:** This fork contains work in progress based on BgDesk 2.0.0.
 > Browser-window handoff, viewer changes, and automatic idle shutdown are not fully validated for production.
 > The idle-shutdown path has not yet been verified end to end with all older MCP clients disconnected.
@@ -33,7 +47,7 @@ Events include role, PID, Windows session, timestamp, event name and, when avail
 - **Lifecycle cleanup:** Agent disconnect and forced-exit cleanup have been exercised against a real background session to reduce leftover work areas and processes.
 - **Session recovery:** The host attempts to reconnect the existing child session without signing it out or closing its applications, including when Windows denies session-information queries. Automatic idle host shutdown is implemented but still needs end-to-end validation without older MCP clients.
 - **Bundled agent skill:** The MCP server exposes the `bgdesk` skill as a resource and a tool, and can install it explicitly for Codex or Claude Code without overwriting a different existing skill.
-- **Windows installer:** A per-user x64 MSI packages both executables. The experimental, unsigned [development prerelease](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/dev-0.1.0-20261124) was tested for installation, installed CLI/MCP status and uninstallation.
+- **Windows installer:** A per-user x64 MSI packages both executables. The unsigned [0.1.1 preview](https://github.com/ronwarshawsky/AgenticWinHeadless/releases/tag/v0.1.1) is available for download; its clean-machine install, upgrade and uninstall still need validation.
 
 **Current limitations:** Browser and native-window handoff are development features; see the setup and validation notes below. Applications differ in how they handle capture and background input. Changing the actual background-session resolution is not yet implemented. This snapshot is not a production release.
 
@@ -60,7 +74,7 @@ agenticwinheadless install-skill codex
 
 An agent can instead call `get_skill`, read the `skill://bgdesk/SKILL.md` MCP resource, or call `install_bgdesk_skill` with `agent` set to `codex` or `claude-code`. Installation is never performed during MCP startup, and a different existing skill is preserved. Some agent clients need a new session to discover an installed skill; MCP resource discovery support varies by client.
 
-The skill is embedded in the CLI executable, including single-file builds. The existing development MSI predates this feature; build a new package from the updated source to include it.
+The skill is embedded in the CLI executable, including the 0.1.1 preview MSI. The older development MSI predates this feature.
 
 ## Upstream installer (not this fork)
 
@@ -120,6 +134,8 @@ Optional: for an agent that should always prefer the background desktop, add the
 
 ## How it works
 
+For the process boundaries, work-area lifecycle, desktop controls, update and recovery flows, see the [architecture guide](docs/architecture/README.md).
+
 BgDesk uses a Windows **child session**, a documented loopback Remote Desktop session that runs under your existing logon ([Microsoft docs](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions)). It is the same account with the same files and installed apps, on a second desktop that has its own input queue. It is an ordinary desktop, so `SendInput`, screen capture and drag and drop between windows behave as they do for a person.
 
 | Part | Runs in | Job |
@@ -130,7 +146,7 @@ BgDesk uses a Windows **child session**, a documented loopback Remote Desktop se
 
 ## Layers
 
-The background desktop is one large screen (6360x3228) divided into twelve areas of 1440x900, in four columns and three rows, with a gap of 120 pixels around each and a strip of 48 pixels reserved at the bottom of the screen for the taskbar. Every agent that connects gets one of them, its layer, the first time it uses a tool. For the agent the layer is the whole screen: pictures show only it, coordinates start at its top-left corner, and nothing outside it can be clicked.
+The default background desktop is one large screen (6360x3228) divided into twelve areas of 1440x900, in four columns and three rows, with a gap of 120 pixels around each and a strip of 48 pixels reserved at the bottom of the screen for the taskbar. Smaller resolution presets provide fewer areas. Every agent that connects gets one of them, its layer, the first time it uses a tool. For the agent the layer is the whole screen: pictures show only it, coordinates start at its top-left corner, and nothing outside it can be clicked.
 
 - Nothing to configure. Each MCP server process is one agent and one layer.
 - The windows of a layer stay inside it. A window that a program opens elsewhere is moved in, one that is too large is made to fit, a maximized window fills the layer, and a minimized one is restored (a layer has no taskbar to bring it back from). A window belongs to the layer whose agent started its program; one made by another process for that start (a folder window, a Store app, a copy of the program that was already running) is claimed by the starting layer.
@@ -184,7 +200,10 @@ Run `agenticwinheadless workplace` (or `agenticwinheadless workplace --app` to o
   - The agent can still look (`screenshot`, `list_windows`, `clipboard_read`), so it sees what you do, but any action it tries is held for up to 25 seconds and then answered in plain text (`Not done: the user is working in this layer right now...`), never as an error, and is not replayed onto the changed screen after you hand back.
   - Control returns to the agent when you click **Hand back**, when the page closes (releasing any mouse button held for a drag), or after 2 minutes without input.
 - **Asking for you**: when an agent hits a login, a captcha, a payment or a decision that is yours, it calls `ask_user`. Its card highlights as `Needs you` with the message and the tab title shows the count; once you take over and hand the screen back (or dismiss the request), the call returns and the agent continues.
-- **Access**: the listener binds to `127.0.0.1` only, checks the `Host` header (blocking DNS rebinding) and WebSocket `Origin`, sets a strict Content Security Policy with no external assets, and requires a 192-bit token stored in `web.token` under `%LOCALAPPDATA%\BgDesk` (exchanged once for an `HttpOnly; SameSite=Strict` cookie by `agenticwinheadless workplace`).
+- **Work-area controls**: the card menu can close or reset that area. Applications in it are stopped and unsaved work may be lost; a reset creates a fresh area, while a closed area can reopen on the agent's next desktop request. The agent must take a fresh screenshot before acting. This does not restart the external agent. A separate workplace control requests shutdown of the shared background session and affects every area. A later agent request can start it again. Cleanup can fail if a window's ownership or restoration cannot be verified; inspect the reported condition before retrying.
+- **Reconnect workplace** retries the page connection and checks that the host and agent match the current child session. It does not start a stopped host or force a disconnected Codex client to reconnect.
+- **Update a running installation:** run `deploy-agenticwinheadless.cmd` from the source checkout. It closes the current work areas and their applications, replaces the executables, and restarts the host and agent in the same Windows child session while leaving the MCP client processes running. Existing agents get a fresh area on their next desktop request and must take a new screenshot before acting. Requests already in progress may need to be retried. Close any main-desktop window handoff first; the update also needs one free work-area slot for its temporary restart helper. If an update fails, follow the reported recovery status and check `agenticwinheadless status` before retrying. An old executable backup can remain while a running client still has it open.
+- **Access**: the listener binds to `127.0.0.1` only, checks the `Host` header (blocking DNS rebinding) and WebSocket `Origin`, sets a strict Content Security Policy with no external assets, and requires a 192-bit token stored in `web.token` under `%LOCALAPPDATA%\BgDesk-Codex` (exchanged once for an `HttpOnly; SameSite=Strict` cookie by `agenticwinheadless workplace`).
 
 ## Tools
 
@@ -217,7 +236,7 @@ agenticwinheadless mcp | install <agent> | uninstall <agent>
 agenticwinheadless up [width height] | down | workplace [--print|--app] | status | diagnose | shot <file.png> | call <op> [json] | enable | disable
 ```
 
-The background desktop is 6360x3228 unless `up` is given another size; a smaller desktop is divided into as many layers as fit, or used whole as one layer. `agenticwinheadless down` logs the whole background session off, with every layer; `shot` and `call` use a layer named `main` unless the JSON names another with `"layer"`.
+The default background desktop is 6360x3228; the viewer can save a different preset, and `up` can be given an explicit size. A smaller desktop is divided into as many layers as fit, or used whole as one layer. `agenticwinheadless down` logs the whole background session off, with every layer; `shot` and `call` use a layer named `main` unless the JSON names another with `"layer"`.
 
 ## Build from source
 

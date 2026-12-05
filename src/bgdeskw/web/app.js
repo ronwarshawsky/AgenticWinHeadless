@@ -5,7 +5,7 @@
     grid: $("grid"), empty: $("empty"), down: $("down"), focus: $("focus"), stage: $("stage"), picture: $("picture"), sink: $("sink"),
     waiting: $("waiting"), title: $("title"), actions: $("actions"), windows: $("windows"), back: $("back"), crumb: $("crumb"),
     conn: $("conn"), connText: $("connText"), status: $("status"), take: $("take"), handback: $("handback"), help: $("help"),
-    helpText: $("helpText"), dismiss: $("dismiss"), toast: $("toast"),
+    helpText: $("helpText"), dismiss: $("dismiss"), toast: $("toast"), shutdown: $("shutdown"), reconnect: $("reconnect"),
   };
   const TILE = { w: 1440, h: 900 };
 
@@ -15,11 +15,13 @@
   let connected = false;
   let receivedLayers = false;
   let retry = 500;
+  let reconnectTimer = 0;
   const cards = new Map();         // layer key -> card parts
   const youHad = new Set();        // layers this page held at the last push, to notice when control ended without us asking
   let panelTimer = 0;
   let nextId = 1;
   const waitingAcks = new Map();
+  const busyAreas = new Set();
 
   const focusKey = () => {
     const m = /^#\/layer\/(.+)$/.exec(location.hash);
@@ -39,6 +41,7 @@
   }
 
   function whatOf(l) {
+    if (l.cleanupFailed) return "Cleanup incomplete. Inspect the area and retry.";
     if (l.help) return l.help;
     if (l.state === "user") return l.you ? "You are in control" : "Another window has control";
     if (l.doing) return l.doing;
@@ -49,9 +52,11 @@
   const PILL = { working: "Working", idle: "Idle", needs: "Needs you", user: "You" };
 
   function makeCard(l) {
+    const card = document.createElement("article");
+    card.className = "card";
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "card";
+    button.className = "card-open";
     const shot = document.createElement("img");
     shot.className = "shot";
     shot.alt = "";
@@ -72,7 +77,23 @@
     info.append(top, what);
     button.append(shot, info);
     button.addEventListener("click", () => { location.hash = `#/layer/${encodeURIComponent(l.key)}`; });
-    return { button, shot, name, pill, slot, what, label: "" };
+    const menu = document.createElement("details");
+    menu.className = "area-menu";
+    const toggle = document.createElement("summary");
+    toggle.setAttribute("aria-label", `Work area actions for ${nameOf(l)}`);
+    toggle.textContent = "⋮";
+    const actions = document.createElement("div");
+    actions.className = "area-menu-items";
+    for (const [action, text] of [["reset-area", "Reset work area"], ["close-area", "Close work area"]]) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.textContent = text;
+      item.addEventListener("click", () => { menu.open = false; manageArea(l.key, action); });
+      actions.append(item);
+    }
+    menu.append(toggle, actions);
+    card.append(button, menu);
+    return { button: card, open: button, menu, toggle, shot, name, pill, slot, what, label: "" };
   }
 
   function renderCards() {
@@ -84,15 +105,16 @@
       if (!c) { c = makeCard(l); cards.set(l.key, c); }
       const text = nameOf(l);
       if (c.name.textContent !== text) c.name.textContent = text;
-      const state = PILL[l.state] || "Idle";
-      if (c.pill.textContent !== state) { c.pill.textContent = state; c.pill.className = `pill ${l.state}`; }
-      c.button.classList.toggle("needs", l.state === "needs");
+      const state = l.cleanupFailed ? "Attention" : (PILL[l.state] || "Idle");
+      if (c.pill.textContent !== state) { c.pill.textContent = state; c.pill.className = `pill ${l.cleanupFailed ? "needs" : l.state}`; }
+      c.button.classList.toggle("needs", l.cleanupFailed || l.state === "needs");
       const slot = `Layer ${l.slot + 1}`;
       if (c.slot.textContent !== slot) c.slot.textContent = slot;
       const what = whatOf(l);
       if (c.what.textContent !== what) c.what.textContent = what;
       const label = `${text}, ${state.toLowerCase()}, ${what}`;
-      if (c.label !== label) { c.label = label; c.button.setAttribute("aria-label", label); }
+      if (c.label !== label) { c.label = label; c.open.setAttribute("aria-label", label); c.toggle.setAttribute("aria-label", `Work area actions for ${text}, ${slot}`); }
+      c.menu.querySelectorAll("button").forEach((item) => { item.disabled = !connected || busyAreas.has(l.key); });
       const want = previous ? previous.nextElementSibling : el.grid.firstElementChild;
       if (want !== c.button) el.grid.insertBefore(c.button, want);
       previous = c.button;
@@ -132,7 +154,8 @@
     el.handback.hidden = !mine;
     el.stage.classList.toggle("controlling", mine);
     el.status.classList.toggle("you", mine);
-    el.status.textContent = mine ? "You are in control. The agent can look but not act."
+    el.status.textContent = l.cleanupFailed ? "Cleanup was incomplete. Inspect this area and retry its close or reset."
+      : mine ? "You are in control. The agent can look but not act."
       : other ? "Another window of this page has control."
       : l.state === "working" ? "The agent is working here."
       : l.state === "needs" ? "The agent is waiting for you."
@@ -228,17 +251,23 @@
   }
 
   function connect() {
-    socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-    socket.binaryType = "arraybuffer";
-    socket.addEventListener("open", () => { connected = true; retry = 500; setConn(); watch(); });
-    socket.addEventListener("message", (e) => {
+    clearTimeout(reconnectTimer); reconnectTimer = 0;
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    socket = ws;
+    ws.binaryType = "arraybuffer";
+    ws.addEventListener("open", () => { if (socket !== ws) return; connected = true; retry = 500; setConn(); watch(); });
+    ws.addEventListener("message", (e) => {
+      if (socket !== ws) return;
       if (typeof e.data !== "string") { onPicture(e.data); return; }
       const m = JSON.parse(e.data);
       if (m.type === "layers") onLayers(m);
       else if (m.type === "ack") onAck(m);
     });
-    socket.addEventListener("close", () => {
+    ws.addEventListener("close", () => {
+      if (socket !== ws) return;
       connected = false;
+      for (const done of waitingAcks.values()) done({ ok: false, error: "Connection lost.", uncertain: true });
+      waitingAcks.clear();
       press = null;
       pendingText = "";
       clearTimeout(textTimer); textTimer = 0;
@@ -247,10 +276,34 @@
       youHad.clear();
       setConn();
       render();
-      setTimeout(connect, retry);
+      reconnectTimer = setTimeout(connect, retry);
       retry = Math.min(5000, retry * 2);
     });
   }
+
+  el.reconnect.addEventListener("click", async () => {
+    if (el.reconnect.disabled) return;
+    el.reconnect.disabled = true;
+    toast("Checking the workplace connection…");
+    try {
+      if (!connected) {
+        clearTimeout(reconnectTimer); reconnectTimer = 0;
+        const previous = socket;
+        socket = null;
+        try { previous?.close(); } catch { /* already closed */ }
+        connect();
+      }
+      const deadline = Date.now() + 10000;
+      while (!connected && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!connected) throw new Error("The workplace is unavailable. Start BgDesk and retry.");
+      const response = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error("The workplace status could not be checked.");
+      const state = await response.json();
+      if (!state.ready) throw new Error("The background session is not ready. Check BgDesk status and retry.");
+      toast("Workplace connected; the background session is ready.");
+    } catch (error) { toast(error.message || "Could not reconnect the workplace."); }
+    finally { el.reconnect.disabled = false; }
+  });
 
   function onAck(m) {
     const done = waitingAcks.get(m.id);
@@ -260,12 +313,49 @@
   }
 
   // ---- taking over ----
-  function ask(message) {
+  function ask(message, timeout = 4000) {
     const id = nextId++;
     message.id = id;
-    send(message);
-    return new Promise((resolve) => { waitingAcks.set(id, resolve); setTimeout(() => { if (waitingAcks.delete(id)) resolve({ ok: false, error: "no answer" }); }, 4000); });
+    return new Promise((resolve) => {
+      waitingAcks.set(id, resolve);
+      if (!send(message)) { waitingAcks.delete(id); resolve({ ok: false, error: "The workplace is disconnected." }); return; }
+      setTimeout(() => { if (waitingAcks.delete(id)) resolve({ ok: false, error: "no answer", uncertain: true }); }, timeout);
+    });
   }
+
+  async function manageArea(key, action) {
+    if (!connected || busyAreas.has(key)) return;
+    const label = action === "reset-area" ? "Reset" : "Close";
+    if (!window.confirm(`${label} this work area? Its applications will close and unsaved work may be lost. Other work areas will keep running.`)) return;
+    busyAreas.add(key); renderCards();
+    toast(`${label === "Reset" ? "Resetting" : "Closing"} work area…`);
+    const result = await ask({ type: action, layer: key }, 120000);
+    if (!result.uncertain) busyAreas.delete(key);
+    if (result.ok) {
+      toast(action === "reset-area" ? "Work area reset." : "Work area closed. It can reopen on the agent's next action.");
+    } else toast(result.uncertain ? "No response; the action may still be running. Check the area before retrying." : (result.error || "Could not change the work area."));
+    renderCards();
+  }
+
+  el.shutdown.addEventListener("click", async () => {
+    if (!connected || el.shutdown.disabled) return;
+    if (!window.confirm("Shut down the background Windows session? This affects every work area and closes its applications. Unsaved work may be lost.")) return;
+    el.shutdown.disabled = true;
+    const requestSocket = socket;
+    toast("Shutting down the background session…");
+    const result = await ask({ type: "shutdown" }, 10000);
+    if (result.ok) {
+      toast("Shutdown requested. The background session is closing.");
+      setTimeout(() => {
+        if (socket === requestSocket && connected && agentUp) {
+          el.shutdown.disabled = false;
+          toast("The session is still running. Check for an application blocking shutdown.");
+        }
+      }, 12000);
+    }
+    else if (!result.uncertain) { el.shutdown.disabled = false; toast(result.error || "Could not request shutdown."); }
+    else toast("The connection ended or did not answer. Check session status to confirm shutdown.");
+  });
 
   el.take.addEventListener("click", async () => {
     const key = focusKey();

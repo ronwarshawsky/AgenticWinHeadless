@@ -29,6 +29,7 @@ static class Agent
 
         using var single = new Mutex(true, @"Local\bgdesk-agent", out var first);
         if (!first) return 0;
+        _ = AreaLifecycle.RestartToken;
 
         Diagnostics.Info("agent.desktop.wait.start");
         WaitForDesktop();
@@ -52,6 +53,10 @@ static class Agent
         // Layers claimed over this connection live as long as it does, so an agent that goes away
         // (cleanly or not) gives its layer back.
         var owned = new HashSet<string>();
+        IDisposable? externalArea = null;
+        IDisposable? externalLayout = null, resizeLease = null;
+        string? externalKey = null;
+        int resizeOldWidth = 0, resizeOldHeight = 0, resizeWidth = 0, resizeHeight = 0;
         try
         {
             using (pipe)
@@ -66,26 +71,111 @@ static class Agent
                     {
                         var q = (JsonObject)JsonNode.Parse(line)!;
                         var op = (string?)q["op"] ?? "";
-                        if (op.StartsWith("workplace.", StringComparison.Ordinal))
+                        using var layoutOperation = op is "layout.begin" or "layout.pause" or "layout.commit" or "layout.abort" or "ping" or "logoff" or "workplace.layers" or "workplace.reconnect-pending" ? null : LayoutLifecycle.Enter();
+                        if (op is "layout.begin" or "layout.pause")
+                        {
+                            if (resizeLease is not null || externalArea is not null) throw new InvalidOperationException("A desktop operation is already in progress on this connection.");
+                            var lease = LayoutLifecycle.Begin();
+                            try
+                            {
+                                var screen = Screen.PrimaryScreen!.Bounds;
+                                var width = op == "layout.pause" ? screen.Width : (int?)q["width"] ?? throw new ArgumentException("width is required");
+                                var height = op == "layout.pause" ? screen.Height : (int?)q["height"] ?? throw new ArgumentException("height is required");
+                                if (op == "layout.begin") Layers.ValidateDisplayLayout(width, height);
+                                resizeOldWidth = screen.Width; resizeOldHeight = screen.Height; resizeWidth = width; resizeHeight = height;
+                                resizeLease = lease;
+                                res = new JsonObject { ["width"] = resizeOldWidth, ["height"] = resizeOldHeight };
+                            }
+                            catch { lease.Dispose(); throw; }
+                        }
+                        else if (op == "layout.commit")
+                        {
+                            if (resizeLease is null) throw new InvalidOperationException("No desktop resize is in progress.");
+                            Layers.CommitDisplayLayout(resizeWidth, resizeHeight);
+                            LayoutLifecycle.Verified();
+                            resizeLease.Dispose(); resizeLease = null;
+                            res = new JsonObject();
+                        }
+                        else if (op == "layout.abort")
+                        {
+                            if (resizeLease is null) throw new InvalidOperationException("No desktop resize is in progress.");
+                            var screen = Screen.PrimaryScreen!.Bounds;
+                            if (screen.Width != resizeOldWidth || screen.Height != resizeOldHeight) LayoutLifecycle.Uncertain();
+                            resizeLease.Dispose(); resizeLease = null;
+                            res = new JsonObject { ["restored"] = screen.Width == resizeOldWidth && screen.Height == resizeOldHeight };
+                        }
+                        else if (op == "area.begin")
+                        {
+                            if (externalArea is not null) throw new InvalidOperationException("An area operation is already in progress.");
+                            var key = (string?)q["layer"] ?? throw new ArgumentException("layer is required");
+                            var heldLayout = LayoutLifecycle.Enter();
+                            IDisposable? lease = null;
+                            try
+                            {
+                                lease = AreaLifecycle.Enter(key);
+                                owned.Add(key);
+                                Layers.SetOwner(key, owned);
+                                Layers.Get(key);
+                                if (AreaLifecycle.Blocked(key, "open_window_view") is { } blocked)
+                                {
+                                    lease.Dispose();
+                                    heldLayout.Dispose();
+                                    res = new JsonObject { ["held"] = true, ["notice"] = blocked };
+                                }
+                                else { externalArea = lease; externalLayout = heldLayout; externalKey = key; res = new JsonObject(); }
+                            }
+                            catch { lease?.Dispose(); heldLayout.Dispose(); throw; }
+                        }
+                        else if (op == "area.end")
+                        {
+                            if (externalArea is null || externalKey != (string?)q["layer"]) throw new InvalidOperationException("No matching area operation.");
+                            externalArea.Dispose(); externalArea = null; externalLayout?.Dispose(); externalLayout = null; externalKey = null;
+                            res = new JsonObject();
+                        }
+                        else if (op == "area.view-confirmed")
+                        {
+                            var key = (string?)q["layer"] ?? throw new ArgumentException("layer is required");
+                            if (!owned.Contains(key)) throw new InvalidOperationException("The area is not owned by this connection.");
+                            using var area = AreaLifecycle.Enter(key);
+                            var pid = (int?)q["viewer_pid"] ?? throw new ArgumentException("viewer_pid is required");
+                            Layers.RunInPlace(key, layer => { WindowView.ConfirmRestored(layer, pid); return 0; });
+                            res = new JsonObject();
+                        }
+                        else if (op.StartsWith("workplace.", StringComparison.Ordinal))
                         {
                             // Looking at the layers is not working in them: no turn, no layer made, nothing recorded.
                             res = Workplace.Handle(op, q);
                         }
                         else
                         {
+                            var layerKey = (string?)q["layer"];
+                            using var area = layerKey is not null && op is not ("ping" or "front" or "describe" or "ontop" or "logoff")
+                                ? AreaLifecycle.Enter(layerKey) : null;
                             if ((bool?)q["owner"] == true && (string?)q["layer"] is { } claimed)
                             {
                                 owned.Add(claimed);
                                 Layers.SetOwner(claimed, owned);
                             }
-                            var layerKey = (string?)q["layer"];
                             if (layerKey is not null && op == "ask_user")
                             {
                                 // The agent cannot go on without the user. Not an action on the screen, so not gated and not timed.
                                 var wait = Math.Clamp(((int?)q["wait_seconds"] ?? 300) * 1000, 1000, 1_800_000);
                                 Layers.Get(layerKey);
+                                // Waiting for the user must not prevent area cleanup.
+                                area?.Dispose();
+                                layoutOperation?.Dispose();
                                 res = new JsonObject { ["note"] = Layers.AskUser(layerKey, (string?)q["message"] ?? "The agent needs you.", wait) };
                             }
+                            else if (layerKey is not null && op == "release" && AreaLifecycle.NeedsRecovery(layerKey))
+                            {
+                                // A previous operator cleanup could not prove the tile was clear. The ordinary
+                                // release would free it without that proof, so retry the verified path instead.
+                                area?.Dispose();
+                                using (AreaLifecycle.Enter(layerKey, exclusive: true)) Layers.ManageArea(layerKey, reset: false);
+                                res = new JsonObject();
+                            }
+                            else if (layerKey is not null && AreaLifecycle.Blocked(layerKey, op) is { } blocked)
+                                res = new JsonObject { ["held"] = true, ["notice"] = blocked };
                             else if (layerKey is not null && op is not ("ping" or "front" or "describe" or "ontop" or "logoff"))
                             {
                                 // While the user has the layer, or has just worked in it, an agent's action is not carried out.
@@ -102,6 +192,8 @@ static class Agent
                                     {
                                         if (op == "screenshot") Layers.AgentLooked(layerKey);
                                         res = Layers.Track(layerKey, (string?)q["agent"], op, Layers.Summarize(q), () => Handle(q));
+                                        if (op == "screenshot" && AreaLifecycle.ScreenshotTaken(layerKey) is { } notice)
+                                            res["notice"] = notice;
                                     }
                                 }
                                 finally
@@ -121,9 +213,17 @@ static class Agent
         catch (ObjectDisposedException) { }
         finally
         {
+            externalArea?.Dispose();
+            externalLayout?.Dispose();
+            if (resizeLease is not null)
+            {
+                var screen = Screen.PrimaryScreen!.Bounds;
+                if (screen.Width != resizeOldWidth || screen.Height != resizeOldHeight) LayoutLifecycle.Uncertain();
+                resizeLease.Dispose();
+            }
             // An agent that reconnected owns its layer through the newer connection; leave that one alone.
             foreach (var key in owned)
-                try { Layers.Release(key, owned); } catch { }
+                try { using var layout = LayoutLifecycle.Enter(Timeout.Infinite); using var area = AreaLifecycle.Enter(key, timeoutMs: Timeout.Infinite); if (!AreaLifecycle.NeedsRecovery(key)) Layers.Release(key, owned); } catch { }
         }
     }
 
@@ -171,7 +271,7 @@ static class Agent
         {
             case "ping":
                 var vs = SystemInformation.VirtualScreen;
-                return new JsonObject { ["session"] = Process.GetCurrentProcess().SessionId, ["width"] = vs.Width, ["height"] = vs.Height, ["layers"] = Layers.List() };
+                return new JsonObject { ["session"] = Process.GetCurrentProcess().SessionId, ["agentPid"] = Environment.ProcessId, ["width"] = vs.Width, ["height"] = vs.Height, ["layers"] = Layers.List(), ["restartToken"] = AreaLifecycle.RestartToken };
             case "config":
                 // Timings that tests shorten. Over the agent's own pipe only (the web page cannot reach this).
                 if ((int?)q["heldWaitMs"] is { } held) Layers.HeldWaitMs = Math.Clamp(held, 100, 120_000);
@@ -198,7 +298,8 @@ static class Agent
             case "open_window_view":
                 return Layers.RunInPlace(key, layer => WindowView.Open(layer,
                     (string?)q["source"] ?? throw new ArgumentException("window source is required"),
-                    (int?)q["pid"] ?? throw new ArgumentException("pid is required")));
+                    (int?)q["pid"] ?? throw new ArgumentException("pid is required"),
+                    (int?)q["source_pid"], (long?)q["source_start"]));
             case "close_window_view":
                 return Layers.RunInPlace(key, layer => WindowView.Close(layer,
                     (int?)q["viewer_pid"] ?? throw new ArgumentException("viewer_pid is required")));

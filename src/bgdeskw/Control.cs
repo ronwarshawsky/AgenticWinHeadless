@@ -224,7 +224,8 @@ static partial class Layers
                 Monitor.Wait(ControlLock, 250);
             }
             string result;
-            if (layer.HelpDismissed) result = "The user dismissed the request without doing anything.";
+            if (Peek(key) != layer) result = "The user closed or reset the work area. Take a screenshot before continuing.";
+            else if (layer.HelpDismissed) result = "The user dismissed the request without doing anything.";
             else if (layer.HelpTaken && layer.Controller != "user")
                 result = "The user took over and has handed the screen back" + (layer.HelpAnswer is { Length: > 0 } a ? $", saying: {a}" : "") + ". Take a screenshot to see what changed.";
             else

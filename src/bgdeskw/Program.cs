@@ -17,6 +17,8 @@ static class Program
 
         switch (args.FirstOrDefault())
         {
+            case "session-action":
+                return SessionAction.Run(args);
             case "window-source" when args.Length == 5:
                 return WindowSource.Run(args[1], args[2], args[3], args[4]);
             case "window-source-browser" when args.Length == 5:
@@ -38,7 +40,7 @@ static class Program
                 {
                     if (!first) return 0;
                     Application.EnableVisualStyles();
-                    Application.Run(new HostForm(width, height));
+                    Application.Run(new HostForm(width, height, args.Contains("--apply-pending"), args.Contains("--show")));
                 }
                 return 0;
             case "agent":
