@@ -9,7 +9,7 @@ An MCP server and CLI for background Windows computer use, desktop app testing, 
 AgenticWinHeadless builds on the original BgDesk desktop and its support for multiple agents. This fork focuses on working with applications you already have open, recovering from interruptions, and making problems easier to diagnose:
 
 - **Work with an existing application.** In supported cases, an agent can use a background view of a selected window that is already open on your regular desktop. It can also inspect a running console without typing into it. The application stays in its original Windows session; a handed-off window may move off-screen until it is returned.
-- **Use an existing browser session.** With the AgenticWinHeadless extension connected, an agent can select an existing Chrome or Edge tab instead of starting with a fresh browser profile. This can preserve an existing login. Browser handoff is a preview feature and requires setup; supported sites and interactions still need verification.
+- **Use an existing browser window.** The agent can select an existing Chrome or Edge window through the application-window handoff path, preserving its existing session. Browser handoff is a preview feature; rendering and interaction must be verified for the target window.
 - **Recover with clearer safeguards.** Like BgDesk, the desktop can reconnect to an existing child session after the host stops. This fork reports an unavailable agent instead of automatically signing out that session. Recovery still depends on Windows and the state of the session.
 - **See what went wrong.** Read-only status, a timed diagnostic probe, and local logs help distinguish a stopped host from an unreachable agent and provide details for troubleshooting startup failures.
 - **Install and guide agents more easily.** A Windows installer packages the application, and an optional bundled skill gives Codex and Claude Code guidance on using the background desktop.
@@ -57,9 +57,7 @@ On Windows x64 with the .NET 10 SDK and WiX 5 installed, run `pwsh -File .\build
 
 ### Existing-window handoff
 
-`list_handoff_windows` lists visible windows on the regular desktop and tabs exposed by the AgenticWinHeadless browser extension. Use the exact PID and HWND with `open_window_view`; for Chrome or Edge also provide the bridge PID, tab ID, window ID and URL from discovery. The viewer runs in the background layer; the original application remains in its Windows session and its window is moved outside the visible desktop while it is handed off. `close_window_view` closes only the view and restores the window position. A separate recovery helper attempts the same restoration if the source helper exits unexpectedly. The existing workplace lets the user take control of a background layer and return control to the agent.
-
-For browser handoff, install the MSI, open Chrome's `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select `%LOCALAPPDATA%\Programs\AgenticWinHeadless\browser-extension` (or the corresponding custom install folder). Edge uses `edge://extensions`. The extension requests access to tabs, native messaging and the browser debugger to capture and control the selected page. It uses a separate native-host registration and does not require Notepad Manager. Missing extensions or unsupported windows are reported; do not assume an application accepted input without checking its result.
+`list_handoff_windows` lists visible windows on the regular desktop. Use the exact PID and HWND with `open_window_view` for any supported application, including a browser window and its current active tab. The viewer runs in the background layer; the original application remains in its Windows session and its window is moved outside the visible desktop while it is handed off. `close_window_view` closes only the view and restores the window position. A separate recovery helper attempts the same restoration if the source helper exits unexpectedly. The existing workplace lets the user take control of a background layer and return control to the agent. Verify that the captured view updates and the application accepts input before relying on it.
 
 ## Use the bundled agent skill
 
@@ -220,7 +218,7 @@ Run `agenticwinheadless workplace` (or `agenticwinheadless workplace --app` to o
 | `type` | Unicode text. |
 | `launch` | Start a program, document, folder or web address in the agent's layer. Says so when the program opened no window. |
 | `list_windows` | Visible windows in the agent's layer with rectangles. |
-| `list_handoff_windows` | Find visible source-session windows and connected browser tabs for handoff. |
+| `list_handoff_windows` | Find visible source-session windows for handoff. |
 | `open_window_view`, `close_window_view` | Park a selected source window, operate its background view, and return it without closing the source app. |
 | `open_console_view` | Open a read-only, live view of the visible console buffer for an explicitly selected process ID. The target remains in its original session. |
 | `clipboard_read`, `clipboard_write` | Text on the layer's clipboard, which is separate from yours and from other layers'. |

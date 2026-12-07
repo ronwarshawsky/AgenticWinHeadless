@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\UpdateReconnectFixture\UpdateReconnectFixture.csproj" Aliases="fixture" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.10.0-preview-24080-01" />
@@ -18,7 +20,6 @@
     <None Include="window-stream.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="window-view.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="window-native-fixture.ps1" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="start-browser-source.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\src\bgdesk-update\start-agent-in-session.ps1" Link="start-agent-in-session.ps1" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\src\bgdesk\ConsoleRelay.cs" Link="ConsoleRelay.cs" />
     <Compile Include="..\..\src\bgdesk\Install.cs" Link="Install.cs" />

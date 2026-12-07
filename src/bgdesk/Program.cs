@@ -17,7 +17,6 @@ static class Program
         Console.InputEncoding = new UTF8Encoding(false);
         try
         {
-            if (args.Length > 0 && args[0] == BrowserBridge.Origin) return BrowserBridge.Run(args[0]);
             switch (args.FirstOrDefault())
             {
                 case "console-read" when args.Length == 3:

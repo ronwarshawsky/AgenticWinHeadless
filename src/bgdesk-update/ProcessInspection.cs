@@ -14,6 +14,16 @@ namespace BgDeskUpdate
 
         public static bool HasRole(string command, string role)
         {
+            return MatchesRole(command, role, false);
+        }
+
+        public static bool HasRolePrefix(string command, string prefix)
+        {
+            return MatchesRole(command, prefix, true);
+        }
+
+        private static bool MatchesRole(string command, string role, bool prefix)
+        {
             int count;
             var block = CommandLineToArgvW(command, out count);
             if (block == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -21,7 +31,8 @@ namespace BgDeskUpdate
             {
                 if (count < 2) return false;
                 var argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(block, IntPtr.Size));
-                return string.Equals(argument, role, StringComparison.OrdinalIgnoreCase);
+                return prefix ? argument != null && argument.StartsWith(role, StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(argument, role, StringComparison.OrdinalIgnoreCase);
             }
             finally { LocalFree(block); }
         }

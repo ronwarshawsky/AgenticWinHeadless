@@ -30,20 +30,6 @@ if errorlevel 1 goto :failed
 fc /b "%BGDESK_PUBLISH%\host\bgdeskw.exe" "%BGDESK_INSTALL_DIR%\bgdeskw.exe" >nul
 if errorlevel 1 goto :failed
 :assets
-if not exist "%BGDESK_INSTALL_DIR%\browser-extension\" mkdir "%BGDESK_INSTALL_DIR%\browser-extension"
-if errorlevel 1 goto :failed
-copy /y "%~dp0browser-extension\manifest.json" "%BGDESK_INSTALL_DIR%\browser-extension\manifest.json" >nul
-if errorlevel 1 goto :failed
-copy /y "%~dp0browser-extension\worker.js" "%BGDESK_INSTALL_DIR%\browser-extension\worker.js" >nul
-if errorlevel 1 goto :failed
-copy /y "%~dp0browser-extension\NOTEPAD-MANAGER-LICENSE.txt" "%BGDESK_INSTALL_DIR%\browser-extension\NOTEPAD-MANAGER-LICENSE.txt" >nul
-if errorlevel 1 goto :failed
-copy /y "%~dp0browser-extension\native-host.json" "%BGDESK_INSTALL_DIR%\native-host.json" >nul
-if errorlevel 1 goto :failed
-reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" /ve /t REG_SZ /d "%BGDESK_INSTALL_DIR%\native-host.json" /f >nul
-if errorlevel 1 goto :failed
-reg add "HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" /ve /t REG_SZ /d "%BGDESK_INSTALL_DIR%\native-host.json" /f >nul
-if errorlevel 1 goto :failed
 
 echo Starting AgenticWinHeadless...
 "%BGDESK_INSTALL_DIR%\agenticwinheadless.exe" up

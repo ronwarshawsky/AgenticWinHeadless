@@ -16,5 +16,7 @@ public class UpdateProcessInspectionTests
         Assert.IsFalse(ProcessInspection.IsMcpCommandLine("\"C:\\tools\\agenticwinheadless.exe\" mcptool"));
         Assert.IsTrue(ProcessInspection.HasRole("\"C:\\tools\\bgdeskw.exe\" window-source 123", "window-source"));
         Assert.IsFalse(ProcessInspection.HasRole("\"C:\\window-source\\bgdeskw.exe\" host", "window-source"));
+        Assert.IsTrue(ProcessInspection.HasRolePrefix("\"C:\\tools\\bgdeskw.exe\" window-source-legacy 123", "window-source-"));
+        Assert.IsFalse(ProcessInspection.HasRolePrefix("\"C:\\window-source-legacy\\bgdeskw.exe\" host", "window-source-"));
     }
 }

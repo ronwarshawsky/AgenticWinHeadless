@@ -68,13 +68,11 @@ static class Mcp
         Tool("launch", "Start a program, document, folder or URL in your layer; its windows open there. Chromium browsers and Electron apps get a profile of their own per layer, so they start without the user's logins. When a program only passes its work to a copy already running, the result says so.",
             new JsonObject { ["command"] = P("string", "Executable, file path or URL"), ["args"] = P("string", "Command-line arguments"), ["cwd"] = P("string", "Working directory") }, "command"),
         Tool("list_windows", "List the visible windows in your layer with their rectangles."),
-        Tool("list_handoff_windows", "List visible windows in the current desktop session and connected browser tabs eligible for handoff."),
+        Tool("list_handoff_windows", "List visible windows in the current desktop session eligible for handoff."),
         Tool("open_console_view", "Open a read-only live view of one existing process's visible console buffer.",
             new JsonObject { ["pid"] = P("integer", "Process ID attached to the console") }, "pid"),
-        Tool("open_window_view", "Open an interactive background view of an explicitly selected window or browser tab. The application stays in its original session.",
-            new JsonObject { ["pid"] = P("integer", "Window owner process ID"), ["hwnd"] = P("integer", "Top-level Windows window handle"),
-                ["browser_host_pid"] = P("integer", "AgenticWinHeadless browser bridge process ID"), ["tab_id"] = P("integer", "Exact browser tab ID"),
-                ["window_id"] = P("integer", "Exact browser window ID"), ["url"] = P("string", "Exact current browser tab URL") }, "pid", "hwnd"),
+        Tool("open_window_view", "Open an interactive background view of an explicitly selected window. The application stays in its original session.",
+            new JsonObject { ["pid"] = P("integer", "Window owner process ID"), ["hwnd"] = P("integer", "Top-level Windows window handle") }, "pid", "hwnd"),
         Tool("close_window_view", "Close one background window view and return control without closing the source app or other layer windows.",
             new JsonObject { ["viewer_pid"] = P("integer", "Viewer PID returned by open_window_view") }, "viewer_pid"),
         Tool("clipboard_read", "Read text from your layer's clipboard (separate from the user's clipboard and from other agents')."),
@@ -201,23 +199,13 @@ static class Mcp
                 using var target = System.Diagnostics.Process.GetProcessById(pid);
                 using var self = System.Diagnostics.Process.GetCurrentProcess();
                 if (target.HasExited || target.SessionId != self.SessionId) throw new InvalidOperationException("Window must be in the BgDesk host session");
-                var browser = target.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || target.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase);
-                if (browser && ((int?)q["browser_host_pid"] is null || (long?)q["tab_id"] is null ||
-                    (long?)q["window_id"] is null || (string?)q["url"] is null))
-                    throw new ArgumentException("Browser handoff requires an active AgenticWinHeadless extension and exact tab identity from list_handoff_windows");
                 var start = target.StartTime.ToUniversalTime().Ticks;
                 var source = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
                 windowSource = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe"))
                 {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = browser,
-                    ArgumentList = { browser ? "window-source-browser" : "window-source", pid.ToString(), start.ToString(), hwnd.ToString(), source },
+                    UseShellExecute = false, CreateNoWindow = true,
+                    ArgumentList = { "window-source", pid.ToString(), start.ToString(), hwnd.ToString(), source },
                 }) ?? throw new IOException("Could not start window helper");
-                if (browser)
-                {
-                    windowSource.StandardInput.WriteLine(new JsonObject { ["host_pid"] = (int?)q["browser_host_pid"],
-                        ["tab_id"] = (long?)q["tab_id"], ["window_id"] = (long?)q["window_id"], ["url"] = (string?)q["url"] }.ToJsonString());
-                    windowSource.StandardInput.Close();
-                }
                 q["source"] = source;
                 q["source_pid"] = windowSource.Id;
                 q["source_start"] = windowSource.StartTime.ToUniversalTime().Ticks;

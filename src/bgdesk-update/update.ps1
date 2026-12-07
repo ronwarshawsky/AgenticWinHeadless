@@ -30,7 +30,7 @@ function Assert-NoWindowHandoffs([int]$session) {
     foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'bgdeskw%'" | Where-Object { $_.SessionId -eq $session })) {
         if (-not $p.CommandLine) { throw 'A potential window-handoff process could not be inspected.' }
         if ([BgDeskUpdate.ProcessInspection]::HasRole($p.CommandLine, 'window-source') -or
-            [BgDeskUpdate.ProcessInspection]::HasRole($p.CommandLine, 'window-source-browser')) {
+            [BgDeskUpdate.ProcessInspection]::HasRolePrefix($p.CommandLine, 'window-source-')) {
             throw 'An existing desktop-window handoff is active. Close its view before updating.'
         }
     }

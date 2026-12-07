@@ -10,7 +10,7 @@ namespace BgDesk;
 /// <summary>Runs in the source session and parks the target window while the background view is active.</summary>
 internal static class WindowSource
 {
-    internal static int Run(string pidText, string startText, string handleText, string pipeName, bool browser = false)
+    internal static int Run(string pidText, string startText, string handleText, string pipeName)
     {
         if (!int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) || pid <= 0 ||
             !long.TryParse(startText, NumberStyles.None, CultureInfo.InvariantCulture, out var start) || start <= 0 ||
@@ -22,16 +22,7 @@ internal static class WindowSource
             using var target = Process.GetProcessById(pid);
             var top = new IntPtr(rawHandle);
             Validate(target, start, top);
-            BrowserWindowLease? lease = null;
-            string? browserError = null;
-            if (browser)
-            {
-                try { lease = new BrowserWindowLease(JsonNode.Parse(Console.In.ReadLine() ?? throw new IOException("Browser identity is missing"))!.AsObject(), top, pid); }
-                catch (Exception error) { browserError = error.Message; }
-            }
-            // An invalid browser identity must not move the user's window at all.
-            using var handoff = browserError is null ? WindowHandoff.Begin(target, top) : null;
-            using var browserLease = lease;
+            using var handoff = WindowHandoff.Begin(target, top);
             using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -40,11 +31,6 @@ internal static class WindowSource
             // the viewer disconnects; a broken-pipe flush would mask successful restoration.
             var input = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
             var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-            var browserAttached = false;
-            BrowserWindowLease.Frame? browserFrame = null;
-            var browserWidth = 0;
-            var browserHeight = 0;
-            var browserClicked = false;
             IntPtr lastTarget = IntPtr.Zero;
             while (true)
             {
@@ -56,51 +42,9 @@ internal static class WindowSource
                 {
                     var request = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Invalid request");
                     Validate(target, start, top);
-                    handoff?.EnsureParked();
-                    if (browserError is not null) throw new IOException(browserError);
+                    handoff.EnsureParked();
                     if ((string?)request["op"] != "frame" && GetForegroundWindow() == top)
                         throw new InvalidOperationException("The source application is in use on the regular desktop; return control before acting");
-                    if (browserLease is not null)
-                    {
-                        if (!browserAttached) { browserLease.Attach(); browserAttached = true; }
-                        var state = browserLease.Check();
-                        var operation = (string?)request["op"];
-                        if (operation == "frame")
-                        {
-                            var captured = browserLease.Capture();
-                            if (captured.Url != state.Url || browserLease.Check().Url != captured.Url)
-                                throw new IOException("The browser page changed during capture");
-                            var bytes = Convert.FromBase64String(captured.Png);
-                            if (bytes.Length > 20_000_000) throw new IOException("Browser capture is too large");
-                            using var sourceImage = new MemoryStream(bytes);
-                            using var image = Image.FromStream(sourceImage);
-                            if (image.Width <= 0 || image.Height <= 0 || image.Width > 10000 || image.Height > 10000 || (long)image.Width * image.Height > 16_000_000)
-                                throw new IOException("Invalid browser capture dimensions");
-                            if (browserFrame?.Url != captured.Url) browserClicked = false;
-                            browserFrame = captured; browserWidth = image.Width; browserHeight = image.Height;
-                            output.WriteLine(new JsonObject { ["png"] = captured.Png, ["width"] = browserWidth, ["height"] = browserHeight }.ToJsonString());
-                            continue;
-                        }
-                        if (browserFrame is null || state.Url != browserFrame.Url)
-                            throw new InvalidOperationException("The browser page changed; wait for the refreshed view and click the page again");
-                        if (operation is not ("click" or "scroll" or "text" or "key" or "chord")) throw new ArgumentException("Unsupported browser operation");
-                        if ((operation is "text" or "key" or "chord") && !browserClicked)
-                            throw new InvalidOperationException("Click the browser page before typing");
-                        var action = (JsonObject)request.DeepClone();
-                        action.Remove("op"); action["kind"] = operation;
-                        if (operation is "click" or "scroll")
-                        {
-                            var x = (int?)request["x"] ?? throw new ArgumentException("Missing x");
-                            var y = (int?)request["y"] ?? throw new ArgumentException("Missing y");
-                            if (x < 0 || y < 0 || x >= browserWidth || y >= browserHeight) throw new ArgumentException("Point is outside the captured page");
-                            action["x"] = x * browserFrame.Width / browserWidth;
-                            action["y"] = y * browserFrame.Height / browserHeight;
-                        }
-                        browserLease.Act(action, browserFrame.Id);
-                        if (operation == "click") browserClicked = true;
-                        output.WriteLine(new JsonObject { ["posted"] = true }.ToJsonString());
-                        continue;
-                    }
                     JsonObject reply;
                     switch ((string?)request["op"])
                     {
@@ -145,22 +89,22 @@ internal static class WindowSource
                                     break;
                                 }
                             }
-                            var child = browserLease is null ? Virtual.Deepest(top, point) : top;
+                            var child = Virtual.Deepest(top, point);
                             if (GetAncestor(child, 2) != top) throw new InvalidOperationException("Input target is outside the selected window");
                             if ((string?)request["op"] == "click")
                             {
                                 var client = point;
                                 if (!ScreenToClient(child, ref client)) throw new InvalidOperationException("Cannot map click coordinates");
-                                Post(child, 0x0200, 0, Pack(client), browserLease is not null);
-                                Post(child, 0x0201, 1, Pack(client), browserLease is not null);
-                                Post(child, 0x0202, 0, Pack(client), browserLease is not null);
+                                Post(child, 0x0200, 0, Pack(client));
+                                Post(child, 0x0201, 1, Pack(client));
+                                Post(child, 0x0202, 0, Pack(client));
                                 lastTarget = child;
                             }
                             else
                             {
                                 var delta = (int?)request["delta"] ?? throw new ArgumentException("Missing scroll delta");
                                 if (delta == 0 || Math.Abs((long)delta) > 1200) throw new ArgumentException("Invalid scroll delta");
-                                Post(child, 0x020a, (long)(ushort)(short)delta << 16, Pack(point), browserLease is not null);
+                                Post(child, 0x020a, (long)(ushort)(short)delta << 16, Pack(point));
                             }
                             reply = new JsonObject { ["posted"] = true };
                             break;
@@ -168,7 +112,7 @@ internal static class WindowSource
                             var text = (string?)request["text"] ?? throw new ArgumentException("Missing text");
                             if (text.Length > 4096 || text.Any(char.IsControl)) throw new ArgumentException("Text must contain at most 4096 printable characters");
                             CheckInputTarget(top, lastTarget);
-                            foreach (var ch in text) Post(lastTarget, 0x0102, ch, 1, browserLease is not null);
+                            foreach (var ch in text) Post(lastTarget, 0x0102, ch, 1);
                             reply = new JsonObject { ["posted"] = true };
                             break;
                         case "key":
@@ -177,8 +121,8 @@ internal static class WindowSource
                             CheckInputTarget(top, lastTarget);
                             var scan = MapVirtualKey((uint)key, 0);
                             var down = 1L | ((long)scan << 16);
-                            Post(lastTarget, 0x0100, key, down, browserLease is not null);
-                            Post(lastTarget, 0x0101, key, down | (1L << 30) | (1L << 31), browserLease is not null);
+                            Post(lastTarget, 0x0100, key, down);
+                            Post(lastTarget, 0x0101, key, down | (1L << 30) | (1L << 31));
                             reply = new JsonObject { ["posted"] = true };
                             break;
                         case "chord":
@@ -187,8 +131,6 @@ internal static class WindowSource
                                 ((bool?)request["alt"] == true && chordKey is 0x09 or 0x73))
                                 throw new ArgumentException("Unsupported shortcut");
                             CheckInputTarget(top, lastTarget);
-                            if (browserLease is not null)
-                                throw new InvalidOperationException("Browser shortcuts are unavailable without changing the source keyboard state");
                             var translatedChars = SendChord(lastTarget, (ushort)chordKey, (bool?)request["ctrl"] == true,
                                 (bool?)request["shift"] == true, (bool?)request["alt"] == true);
                             reply = new JsonObject { ["posted"] = true, ["translated_chars"] = translatedChars };
@@ -254,11 +196,9 @@ internal static class WindowSource
         }
         throw new InvalidOperationException("This background shortcut is not supported by the selected control");
     }
-    static void Post(IntPtr hwnd, uint message, long wparam, long lparam, bool queued)
+    static void Post(IntPtr hwnd, uint message, long wparam, long lparam)
     {
-        if (!queued) { Send(hwnd, message, wparam, lparam); return; }
-        if (!PostMessage(hwnd, message, new IntPtr(wparam), new IntPtr(lparam)))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Windows rejected background input");
+        Send(hwnd, message, wparam, lparam);
     }
     static void Send(IntPtr hwnd, uint message, long wparam, long lparam)
     {
@@ -282,7 +222,6 @@ internal static class WindowSource
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point point);
-    [DllImport("user32.dll", EntryPoint="PostMessageW", SetLastError=true)] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint map);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
     static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);

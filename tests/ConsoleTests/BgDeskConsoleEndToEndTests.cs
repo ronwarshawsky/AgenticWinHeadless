@@ -44,36 +44,216 @@ public class BgDeskConsoleEndToEndTests
         }
     }
 
-    [TestMethod, Timeout(30000)]
-    public async Task BrowserWithoutBridgeIdentityIsRejectedWithoutChangingSource()
+    [TestMethod, Timeout(60000)]
+    public async Task NativeBrowserAccessibilityReportsChangesWhileParked()
     {
         var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var currentSession = Process.GetCurrentProcess().SessionId;
-        using var chrome = Process.GetProcessesByName("chrome").FirstOrDefault(p => p.SessionId == currentSession && p.MainWindowHandle != IntPtr.Zero)
-            ?? throw new AssertFailedException("An existing Chrome window in the source session is required");
-        var hwnd = chrome.MainWindowHandle;
-        var foreground = GetForegroundWindow();
-        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwndValue = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
+        using var browser = Process.GetProcessById(pid);
+        var hwnd = new IntPtr(hwndValue);
+        Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+        System.Windows.Automation.AutomationElement? Find(string name) => root.FindFirst(
+            System.Windows.Automation.TreeScope.Descendants,
+            new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.NameProperty, name));
+        var until = DateTime.UtcNow.AddSeconds(10);
+        while (Find("RED_STATE") is null && DateTime.UtcNow < until) await Task.Delay(250);
+        Assert.IsNotNull(Find("RED_STATE"), "The fixture's initial accessible text was unavailable");
+        var pipeName = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
+        using var helper = Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+            ArgumentList = { "window-source", pid.ToString(), browser.StartTime.ToUniversalTime().Ticks.ToString(), hwndValue.ToString(), pipeName }
+        })!;
         try
         {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
-                ["clientInfo"] = new JsonObject { ["name"] = "browser-capture-safety-e2e", ["version"] = "1" } });
-            var reply = await Request(mcp, 2, "tools/call", new JsonObject { ["name"] = "open_window_view", ["arguments"] =
-                new JsonObject { ["pid"] = chrome.Id, ["hwnd"] = hwnd.ToInt64() } });
-            var result = reply["result"]!;
-            Assert.AreEqual(true, (bool?)result["isError"]);
-            StringAssert.Contains((string)result["content"]![0]!["text"]!, "requires an active AgenticWinHeadless extension");
-            chrome.Refresh();
-            Assert.IsFalse(chrome.HasExited);
-            Assert.AreEqual(hwnd, chrome.MainWindowHandle);
-            Assert.AreEqual(foreground, GetForegroundWindow());
+            using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+            {
+                await pipe.ConnectAsync(15000);
+                using var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
+                using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                await output.WriteLineAsync(new JsonObject { ["op"] = "frame" }.ToJsonString());
+                var frame = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!.AsObject();
+                Assert.IsNull(frame["error"], frame.ToJsonString());
+                await output.WriteLineAsync(new JsonObject { ["op"] = "click", ["x"] = (int)frame["width"]! / 2, ["y"] = (int)frame["height"]! / 2 }.ToJsonString());
+                var click = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!.AsObject();
+                Assert.IsNull(click["error"], click.ToJsonString());
+                until = DateTime.UtcNow.AddSeconds(10);
+                var changedTitle = false;
+                while (DateTime.UtcNow < until)
+                {
+                    browser.Refresh();
+                    changedTitle = browser.MainWindowTitle.Contains("fixture changed", StringComparison.Ordinal);
+                    if (changedTitle && Find("GREEN_STATE") is not null) break;
+                    await Task.Delay(250);
+                }
+                Assert.IsTrue(changedTitle, "The browser did not report the fixture click");
+                Assert.IsNotNull(Find("GREEN_STATE"), "Accessibility did not expose the changed content while the window was parked");
+            }
+            await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(0, helper.ExitCode, await helper.StandardError.ReadToEndAsync());
+            Assert.IsTrue(GetWindowRect(hwnd, out var restored));
+            Assert.AreEqual(original.Left, restored.Left);
+            Assert.AreEqual(original.Top, restored.Top);
+        }
+        finally { if (!helper.HasExited) { helper.Kill(); await helper.WaitForExitAsync(); } }
+    }
+
+    [TestMethod, Timeout(60000)]
+    public async Task NativeBrowserSourceUpdatesAndRestoresTheWindow()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwndValue = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
+        using var browser = Process.GetProcessById(pid);
+        var hwnd = new IntPtr(hwndValue);
+        Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        using (var initialImage = new System.Drawing.Bitmap(original.Right - original.Left, original.Bottom - original.Top))
+        using (var graphics = System.Drawing.Graphics.FromImage(initialImage))
+        {
+            var dc = graphics.GetHdc();
+            try { Assert.IsTrue(PrintWindow(hwnd, dc, 2), "Could not capture the initial browser window"); }
+            finally { graphics.ReleaseHdc(dc); }
+            var color = initialImage.GetPixel(initialImage.Width / 2, initialImage.Height / 2);
+            Assert.IsTrue(color.R > 160 && color.G < 90, $"The browser fixture was not visibly red before handoff: {color}");
+        }
+        var pipeName = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
+        using var helper = Process.Start(new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+            ArgumentList = { "window-source", pid.ToString(), browser.StartTime.ToUniversalTime().Ticks.ToString(), hwndValue.ToString(), pipeName }
+        })!;
+        try
+        {
+            using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+            {
+                await pipe.ConnectAsync(15000);
+                using var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
+                using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                async Task<JsonObject> Call(JsonObject request)
+                {
+                    await output.WriteLineAsync(request.ToJsonString());
+                    var reply = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!.AsObject();
+                    Assert.IsNull(reply["error"], reply.ToJsonString());
+                    return reply;
+                }
+                async Task<(System.Drawing.Color Color, int Width, int Height)> Frame()
+                {
+                    var reply = await Call(new JsonObject { ["op"] = "frame" });
+                    using var bytes = new MemoryStream(Convert.FromBase64String((string)reply["png"]!));
+                    using var bitmap = new System.Drawing.Bitmap(bytes);
+                    if (Environment.GetEnvironmentVariable("BGDESK_TEST_SCREENSHOT") is { Length: > 0 } path) bitmap.Save(path);
+                    return (bitmap.GetPixel(bitmap.Width / 2, bitmap.Height / 2), bitmap.Width, bitmap.Height);
+                }
+                var before = await Frame();
+                var ready = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < ready && !(before.Color.R > 160 && before.Color.G < 90))
+                {
+                    await Task.Delay(500);
+                    before = await Frame();
+                }
+                await Call(new JsonObject { ["op"] = "click", ["x"] = before.Width / 2, ["y"] = before.Height / 2 });
+                var until = DateTime.UtcNow.AddSeconds(10);
+                var after = before;
+                var changedTitle = false;
+                while (DateTime.UtcNow < until)
+                {
+                    await Task.Delay(500);
+                    after = await Frame();
+                    browser.Refresh();
+                    changedTitle = browser.MainWindowTitle.Contains("fixture changed", StringComparison.Ordinal);
+                    if (changedTitle && after.Color.G > 150 && after.Color.R < 90) break;
+                }
+                Assert.IsTrue(changedTitle, "The browser did not report the fixture click");
+                Assert.IsTrue(before.Color.R > 160 && before.Color.G < 90, $"Initial browser pixels were not red: {before.Color}");
+                Assert.IsTrue(after.Color.G > 150 && after.Color.R < 90, $"Browser pixels did not change after input: {after.Color}");
+            }
+            await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(0, helper.ExitCode, await helper.StandardError.ReadToEndAsync());
+            Assert.IsTrue(GetWindowRect(hwnd, out var restored));
+            Assert.AreEqual(original.Left, restored.Left);
+            Assert.AreEqual(original.Top, restored.Top);
         }
         finally
         {
-            mcp.StandardInput.Close();
+            if (!helper.HasExited) { helper.Kill(); await helper.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod, Timeout(120000)]
+    public async Task NativeBrowserHandoffUpdatesTheViewAndRestoresTheWindow()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwndValue = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
+        Assert.IsTrue(pid > 0 && hwndValue > 0, "A disposable browser fixture is required");
+        using var browser = Process.GetProcessById(pid);
+        Assert.IsTrue(browser.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || browser.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase));
+        var hwnd = new IntPtr(hwndValue);
+        Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        var viewerPid = 0;
+        try
+        {
+            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
+                ["clientInfo"] = new JsonObject { ["name"] = "native-browser-e2e", ["version"] = "1" } });
+            var opened = await Tool(mcp, 2, "open_window_view", new JsonObject { ["pid"] = pid, ["hwnd"] = hwndValue });
+            var match = Regex.Match((string)opened["content"]![0]!["text"]!, @"viewer pid (\d+)");
+            Assert.IsTrue(match.Success, opened.ToJsonString());
+            viewerPid = int.Parse(match.Groups[1].Value);
+            var listed = await Tool(mcp, 3, "list_windows", new JsonObject());
+            var windows = JsonNode.Parse((string)listed["content"]![0]!["text"]!)!.AsArray();
+            var viewer = windows.First(w => (string?)w?["title"] == $"Window view — PID {pid}")!;
+            var bounds = viewer["rect"]!.AsArray();
+            var x = ((int)bounds[0]! + (int)bounds[2]!) / 2;
+            var y = ((int)bounds[1]! + (int)bounds[3]!) / 2;
+
+            async Task<System.Drawing.Color> ReadPixel(int id)
+            {
+                var shot = await Tool(mcp, id, "screenshot", new JsonObject());
+                var image = shot["content"]!.AsArray().First(c => (string?)c?["type"] == "image")!;
+                using var bytes = new MemoryStream(Convert.FromBase64String((string)image["data"]!));
+                using var bitmap = new System.Drawing.Bitmap(bytes);
+                if (Environment.GetEnvironmentVariable("BGDESK_TEST_SCREENSHOT") is { Length: > 0 } path) bitmap.Save(path);
+                return bitmap.GetPixel(x, y);
+            }
+
+            var ready = DateTime.UtcNow.AddSeconds(20);
+            System.Drawing.Color before = default;
+            while (DateTime.UtcNow < ready)
+            {
+                before = await ReadPixel(4);
+                if (before.R > 160 && before.G < 90) break;
+                await Task.Delay(500);
+            }
+            Assert.IsTrue(before.R > 160 && before.G < 90, $"Initial browser pixels were not red: {before}");
+            await Tool(mcp, 5, "click", new JsonObject { ["x"] = x, ["y"] = y });
+            var until = DateTime.UtcNow.AddSeconds(15);
+            System.Drawing.Color after = default;
+            while (DateTime.UtcNow < until)
+            {
+                after = await ReadPixel(6);
+                if (after.G > 150 && after.R < 90) break;
+                await Task.Delay(500);
+            }
+            Assert.IsTrue(after.G > 150 && after.R < 90, $"Browser view did not update after the click: {after}");
+            await Tool(mcp, 7, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid });
+            viewerPid = 0;
+            Assert.IsTrue(GetWindowRect(hwnd, out var restored));
+            Assert.AreEqual(original.Left, restored.Left);
+            Assert.AreEqual(original.Top, restored.Top);
+            Assert.IsFalse(browser.HasExited);
+        }
+        finally
+        {
+            if (viewerPid != 0) { try { await Tool(mcp, 8, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid }); } catch { } }
+            try { mcp.StandardInput.Close(); } catch (IOException) { }
             try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
             catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
+            var error = await mcp.StandardError.ReadToEndAsync();
+            if (!string.IsNullOrWhiteSpace(error)) Console.WriteLine("Handoff diagnostics: " + error);
         }
     }
 
@@ -164,65 +344,6 @@ public class BgDeskConsoleEndToEndTests
         }
     }
 
-    [TestMethod, Timeout(120000)]
-    public async Task RealChromeHelperCrashRestoresPreviousTab()
-    {
-        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var chromePid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
-        var hostPid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HOST_PID") ?? "0");
-        var hwnd = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
-        var snapshot = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-        var tab = snapshot["tabs"]!.AsArray().Single(t => (string?)t?["title"] == "BgDesk browser input fixture");
-        var tabId = (long)tab!["id"]!; var windowId = (long)tab["window_id"]!; var url = (string)tab["url"]!;
-        Assert.IsFalse((bool)tab["active"]!, "The fixture must start as an inactive tab");
-        var original = snapshot["tabs"]!.AsArray().Single(t => (long?)t?["window_id"] == windowId && (bool?)t?["active"] == true);
-        var originalId = (long)original!["id"]!;
-        var pipeName = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
-        var resultPath = Path.Combine(Path.GetTempPath(), "bgdesk-crash-test-" + Guid.NewGuid().ToString("N") + ".txt");
-        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
-        Process? source = null;
-        try
-        {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
-                ["clientInfo"] = new JsonObject { ["name"] = "chrome-crash-e2e", ["version"] = "1" } });
-            var script = Path.Combine(AppContext.BaseDirectory, "start-browser-source.ps1");
-            var helper = Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe");
-            await Tool(mcp, 2, "launch", new JsonObject { ["command"] = "powershell.exe", ["args"] =
-                $"-NoProfile -File \"{script}\" -Exe \"{helper}\" -TargetPid {chromePid} -Handle {hwnd} -PipeName {pipeName} -HostPid {hostPid} -TabId {tabId} -WindowId {windowId} -Url \"{url}\" -ResultPath \"{resultPath}\"" });
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipe.ConnectAsync(20000);
-            using var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-            using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-            await output.WriteLineAsync(new JsonObject { ["op"] = "frame" }.ToJsonString());
-            var reply = JsonNode.Parse((await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)))!)!;
-            Assert.IsNull(reply["error"], reply.ToJsonString());
-            var selected = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-            Assert.IsTrue(selected["tabs"]!.AsArray().Any(t => (long?)t?["id"] == tabId && (bool?)t?["active"] == true));
-            var pid = int.Parse(await File.ReadAllTextAsync(resultPath + ".pid"));
-            source = Process.GetProcessById(pid);
-            Assert.AreEqual(Path.GetFullPath(helper), source.MainModule!.FileName, true, "Unexpected helper executable");
-            source.Kill(); await source.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            var deadline = DateTime.UtcNow.AddSeconds(15); var restored = false;
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                if (current["tabs"]!.AsArray().Any(t => (long?)t?["id"] == originalId && (bool?)t?["active"] == true)) { restored = true; break; }
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(restored, "The browser tab was not restored after the helper crashed");
-        }
-        finally
-        {
-            if (source is not null) { if (!source.HasExited) source.Kill(); source.Dispose(); }
-            try { mcp.StandardInput.Close(); } catch (IOException) { }
-            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
-            if (File.Exists(resultPath)) File.Delete(resultPath);
-            if (File.Exists(resultPath + ".pid")) File.Delete(resultPath + ".pid");
-        }
-    }
-
     [TestMethod, Timeout(30000)]
     public async Task CaptureDisposableMainDesktopChromeThroughSourceHelper()
     {
@@ -248,389 +369,6 @@ public class BgDeskConsoleEndToEndTests
         {
             if (!source.HasExited) { source.Kill(); await source.WaitForExitAsync(); }
         }
-    }
-
-    [TestMethod, Timeout(120000)]
-    public Task MainDesktopChromeTabCanBeEditedAndReturned() => ChromeHandoff(false);
-
-    [TestMethod, Timeout(120000)]
-    public Task MainDesktopActiveChromeTabCanBeEditedAndReturned() => ChromeHandoff(true);
-
-    async Task ChromeHandoff(bool initiallyActive)
-    {
-        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var chromePid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
-        var hostPid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HOST_PID") ?? "0");
-        var hwnd = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
-        using var chrome = Process.GetProcessById(chromePid);
-        Assert.AreEqual(Process.GetCurrentProcess().SessionId, chrome.SessionId, "Chrome must be in the main desktop session");
-        var snapshot = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-        var tab = snapshot["tabs"]!.AsArray().Single(t => (string?)t?["title"] == "BgDesk browser input fixture")!;
-        var tabId = (long)tab["id"]!;
-        var windowId = (long)tab["window_id"]!;
-        Assert.AreEqual(initiallyActive, (bool)tab["active"]!, "The disposable test tab has the wrong initial selection");
-        var original = snapshot["tabs"]!.AsArray().Single(t => (long?)t?["window_id"] == windowId && (bool?)t?["active"] == true)!;
-        var originalId = (long)original["id"]!;
-        var foreground = GetForegroundWindow();
-        Assert.IsTrue(GetCursorPos(out var cursor));
-        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
-        try
-        {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
-                ["clientInfo"] = new JsonObject { ["name"] = "main-desktop-chrome-handoff", ["version"] = "1" } });
-            var opened = await Tool(mcp, 2, "open_window_view", new JsonObject { ["pid"] = chromePid, ["hwnd"] = hwnd,
-                ["browser_host_pid"] = hostPid, ["tab_id"] = tabId, ["window_id"] = windowId, ["url"] = (string)tab["url"]! });
-            var message = (string)opened["content"]![0]!["text"]!;
-            var match = Regex.Match(message, @"viewer pid (\d+)");
-            Assert.IsTrue(match.Success, message);
-            using var viewerProcess = Process.GetProcessById(int.Parse(match.Groups[1].Value));
-            Assert.AreNotEqual(chrome.SessionId, viewerProcess.SessionId, "The viewer must be in the background session");
-            var listed = await Tool(mcp, 3, "list_windows", new JsonObject());
-            var windows = JsonNode.Parse((string)listed["content"]![0]!["text"]!)!.AsArray();
-            var viewer = windows.First(w => (string?)w?["title"] == $"Window view — PID {chromePid}")!;
-            var rect = viewer["rect"]!.AsArray();
-            var beforeShot = await Tool(mcp, 4, "screenshot", new JsonObject());
-            var beforeImage = beforeShot["content"]!.AsArray().First(c => (string?)c?["type"] == "image")!;
-            await File.WriteAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "main-chrome-handoff-before.png"), Convert.FromBase64String((string)beforeImage["data"]!));
-            Console.WriteLine("Viewer bounds: " + rect.ToJsonString());
-            await Tool(mcp, 5, "click", new JsonObject { ["x"] = (int)rect[0]! + 115, ["y"] = (int)rect[1]! + 135 });
-            await Task.Delay(500);
-            const string changed = "BgDeskHandoffVerified";
-            await Tool(mcp, 6, "type", new JsonObject { ["text"] = changed });
-            var deadline = DateTime.UtcNow.AddSeconds(10);
-            var observed = false;
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                observed = ((string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"])?.Contains(changed) == true;
-                if (observed) break;
-                await Task.Delay(150);
-            }
-            if (!observed)
-            {
-                var afterShot = await Tool(mcp, 60, "screenshot", new JsonObject());
-                var afterImage = afterShot["content"]!.AsArray().First(c => (string?)c?["type"] == "image")!;
-                await File.WriteAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "main-chrome-handoff-after.png"), Convert.FromBase64String((string)afterImage["data"]!));
-                var latest = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                Console.WriteLine("Target tab title: " + (string?)latest["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"]);
-            }
-            Assert.IsTrue(observed, "The actual main-desktop Chrome tab did not receive the edit");
-            await Tool(mcp, 7, "desktop_stop", new JsonObject());
-            deadline = DateTime.UtcNow.AddSeconds(10);
-            var restored = false;
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                restored = current["tabs"]!.AsArray().Any(t => (long?)t?["id"] == originalId && (bool?)t?["active"] == true)
-                    && current["tabs"]!.AsArray().Any(t => (long?)t?["id"] == tabId && ((string?)t?["title"])?.Contains(changed) == true);
-                if (restored) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(restored, "The original tab was not restored with the edit preserved in the target tab");
-            chrome.Refresh(); Assert.IsFalse(chrome.HasExited, "Closing the view closed the main-desktop Chrome process");
-            Assert.AreEqual(new IntPtr(hwnd), chrome.MainWindowHandle, "The original Chrome window changed");
-            Assert.AreEqual(foreground, GetForegroundWindow(), "The main-desktop foreground changed");
-            Assert.IsTrue(GetCursorPos(out var after));
-            Assert.AreEqual(cursor.X, after.X); Assert.AreEqual(cursor.Y, after.Y);
-            BridgeCall(hostPid, new JsonObject { ["operation"] = "activate", ["url"] = (string)tab["url"]! });
-            deadline = DateTime.UtcNow.AddSeconds(10);
-            var returned = false;
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                returned = current["tabs"]!.AsArray().Any(t => (long?)t?["id"] == tabId && (bool?)t?["active"] == true &&
-                    ((string?)t?["title"])?.Contains(changed) == true);
-                if (returned) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(returned, "The edited tab could not be selected again on the main desktop");
-        }
-        finally
-        {
-            try { mcp.StandardInput.Close(); } catch (IOException) { }
-            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
-        }
-    }
-
-    [TestMethod, Timeout(120000)]
-    public async Task RealChromeWindowCanBeOperatedThroughViewer()
-    {
-        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var chromePid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
-        var hostPid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HOST_PID") ?? "0");
-        var hwnd = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
-        var snapshot = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-        var tab = snapshot["tabs"]!.AsArray().Single(t => (string?)t?["title"] == "BgDesk browser input fixture");
-        var tabId = (long)tab!["id"]!;
-        Assert.IsFalse((bool)tab["active"]!, "The fixture must start as an inactive tab");
-        var original = snapshot["tabs"]!.AsArray().Single(t => (long?)t?["window_id"] == (long)tab["window_id"]! && (bool?)t?["active"] == true);
-        var originalId = (long)original!["id"]!;
-        var navigationTest = Environment.GetEnvironmentVariable("BGDESK_NAVIGATION_TEST") == "1";
-        var inputText = navigationTest ? "BgDeskViewerNavigate" : "BgDeskViewer783493";
-        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
-        try
-        {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26",
-                ["capabilities"] = new JsonObject(), ["clientInfo"] = new JsonObject { ["name"] = "chrome-view-e2e", ["version"] = "1" } });
-            await Tool(mcp, 2, "open_window_view", new JsonObject { ["pid"] = chromePid, ["hwnd"] = hwnd,
-                ["browser_host_pid"] = hostPid, ["tab_id"] = tabId, ["window_id"] = (long)tab["window_id"]!, ["url"] = (string)tab["url"]! });
-            var listed = await Tool(mcp, 3, "list_windows", new JsonObject());
-            var windows = JsonNode.Parse((string)listed["content"]![0]!["text"]!)!.AsArray();
-            var viewer = windows.First(w => (string?)w?["title"] == $"Window view — PID {chromePid}")!;
-            var rect = viewer["rect"]!.AsArray();
-            Console.WriteLine("Viewer bounds: " + rect.ToJsonString());
-            var shot = await Tool(mcp, 4, "screenshot", new JsonObject());
-            var picture = shot["content"]!.AsArray().First(c => (string?)c?["type"] == "image")!;
-            await File.WriteAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "chrome-view-before.png"), Convert.FromBase64String((string)picture["data"]!));
-            await Tool(mcp, 5, "click", new JsonObject { ["x"] = (int)rect[0]! + 115, ["y"] = (int)rect[1]! + 135 });
-            await Task.Delay(500);
-            await Tool(mcp, 6, "type", new JsonObject { ["text"] = inputText });
-            var deadline = DateTime.UtcNow.AddSeconds(10);
-            var title = "";
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                title = (string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"] ?? "";
-                if (title.Contains(inputText)) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(title.Contains(inputText), "Chrome did not receive input through the viewer");
-            if (navigationTest)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                Assert.IsTrue(((string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["url"])?.Contains("?navigated=1") == true,
-                    "The browser fixture did not navigate");
-                await Task.Delay(2000); // Wait for the viewer's next real frame after navigation.
-                await Tool(mcp, 61, "click", new JsonObject { ["x"] = (int)rect[0]! + 115, ["y"] = (int)rect[1]! + 135 });
-                await Task.Delay(500);
-                await Tool(mcp, 62, "type", new JsonObject { ["text"] = "After" });
-                var continued = false;
-                deadline = DateTime.UtcNow.AddSeconds(10);
-                while (DateTime.UtcNow < deadline)
-                {
-                    current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                    continued = ((string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"])?.Contains("After") == true;
-                    if (continued) break;
-                    await Task.Delay(150);
-                }
-                Assert.IsTrue(continued, "The viewer did not continue operating the tab after navigation");
-            }
-            var foreground = GetForegroundWindow();
-            await Tool(mcp, 63, "key", new JsonObject { ["keys"] = "ctrl+a" });
-            await Task.Delay(500);
-            var afterShortcut = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-            Console.WriteLine("Shortcut event: " + (string?)afterShortcut["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"]);
-            await Tool(mcp, 64, "type", new JsonObject { ["text"] = "BgDeskReplaced" });
-            var replaced = false;
-            deadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                replaced = (string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"] == "BgDesk browser input fixture: BgDeskReplaced";
-                if (replaced) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(replaced, "The browser shortcut did not select and replace the input text");
-            Assert.AreEqual(foreground, GetForegroundWindow(), "The shortcut changed the source session foreground window");
-            await Tool(mcp, 65, "scroll", new JsonObject { ["x"] = (int)rect[0]! + 400, ["y"] = (int)rect[1]! + 350, ["direction"] = "down", ["amount"] = 3 });
-            var scrolled = false;
-            deadline = DateTime.UtcNow.AddSeconds(10);
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                var currentTitle = (string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"];
-                var scrollMatch = Regex.Match(currentTitle ?? "", @"^BgDesk browser input fixture: scroll (\d+)$");
-                scrolled = scrollMatch.Success && int.Parse(scrollMatch.Groups[1].Value) > 0;
-                if (scrolled) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(scrolled, "The browser page did not scroll through the viewer");
-            await Tool(mcp, 7, "desktop_stop", new JsonObject());
-            deadline = DateTime.UtcNow.AddSeconds(10);
-            var restored = false;
-            while (DateTime.UtcNow < deadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"] = "snapshot" });
-                var expectedActiveId = navigationTest ? tabId : originalId;
-                var expectedSelected = current["tabs"]!.AsArray().Any(t => (long?)t?["id"] == expectedActiveId && (bool?)t?["active"] == true);
-                if (expectedSelected)
-                {
-                    var currentTab = current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!;
-                    var probeLease = Guid.NewGuid().ToString("N");
-                    try
-                    {
-                        BridgeCall(hostPid, new JsonObject { ["operation"] = "select_without_focus", ["window_id"] = (long)tab["window_id"]!,
-                            ["tab_id"] = tabId, ["url"] = (string)currentTab["url"]!, ["lease"] = probeLease });
-                        BridgeCall(hostPid, new JsonObject { ["operation"] = "restore_without_focus", ["window_id"] = (long)tab["window_id"]!, ["lease"] = probeLease });
-                        restored = true;
-                        break;
-                    }
-                    catch (AssertFailedException) { /* The viewer still owns the selection. */ }
-                }
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(restored, navigationTest ? "Closing the viewer overrode the navigated tab" : "Closing the viewer did not restore the original browser tab");
-        }
-        finally
-        {
-            try { mcp.StandardInput.Close(); } catch (IOException) { }
-            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
-        }
-    }
-
-    [TestMethod, Timeout(120000)]
-    public async Task RealChromeWindowAcceptsBackgroundInputThroughSourceHelper()
-    {
-        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var chromePid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
-        var hostPid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HOST_PID") ?? "0");
-        var hwnd = long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0");
-        Assert.IsTrue(chromePid > 0 && hostPid > 0 && hwnd > 0, "Disposable Chrome identity is missing");
-        var snapshot = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-        var tab = snapshot["tabs"]!.AsArray().Single(t => (string?)t?["title"] == "BgDesk browser input fixture");
-        var tabId = (long)tab!["id"]!; var windowId = (long)tab["window_id"]!; var url = (string)tab["url"]!;
-        var pipeName = "bgdesk-window-source-" + Guid.NewGuid().ToString("N");
-        var resultPath = Path.Combine(Path.GetTempPath(), "bgdesk-browser-source-" + Guid.NewGuid().ToString("N") + ".txt");
-        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute=false, CreateNoWindow=true,
-            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true, ArgumentList={ "mcp" } })!;
-        try
-        {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"]="2025-03-26",
-                ["capabilities"]=new JsonObject(), ["clientInfo"]=new JsonObject { ["name"]="chrome-source-e2e", ["version"]="1" } });
-            var script = Path.Combine(AppContext.BaseDirectory, "start-browser-source.ps1");
-            var helper = Path.Combine(Path.GetDirectoryName(exe)!, "bgdeskw.exe");
-            await Tool(mcp, 2, "launch", new JsonObject { ["command"]="powershell.exe",
-                ["args"]=$"-NoProfile -File \"{script}\" -Exe \"{helper}\" -TargetPid {chromePid} -Handle {hwnd} -PipeName {pipeName} -HostPid {hostPid} -TabId {tabId} -WindowId {windowId} -Url \"{url}\" -ResultPath \"{resultPath}\"" });
-            using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
-            {
-            await pipe.ConnectAsync(20000);
-            using var input = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-            using var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush=true };
-            async Task Invoke(JsonObject q) {
-                await output.WriteLineAsync(q.ToJsonString());
-                var line = await input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
-                var reply = JsonNode.Parse(line ?? throw new AssertFailedException("Browser helper disconnected"))!;
-                Assert.IsNull(reply["error"], reply.ToJsonString());
-                if ((string?)q["op"] != "frame") Console.WriteLine("Browser input reply: " + reply.ToJsonString());
-            }
-            await Invoke(new JsonObject { ["op"]="frame" });
-            await Invoke(new JsonObject { ["op"]="click", ["x"]=150, ["y"]=110 });
-            var clickDeadline = DateTime.UtcNow.AddSeconds(5);
-            var focused = false;
-            while (DateTime.UtcNow < clickDeadline)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-                focused = (string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"] == "BgDesk browser input fixture: focused";
-                if (focused) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(focused, "The actual Chrome page did not focus its input after the background click");
-            await Invoke(new JsonObject { ["op"]="text", ["text"]="BgDeskChrome783493" });
-            var until = DateTime.UtcNow.AddSeconds(10);
-            var title = "";
-            while (DateTime.UtcNow < until)
-            {
-                var current = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-                title = (string?)current["tabs"]!.AsArray().First(t => (long?)t?["id"] == tabId)!["title"] ?? "";
-                if (title.Contains("BgDeskChrome783493")) break;
-                await Task.Delay(150);
-            }
-            Assert.IsTrue(title.Contains("BgDeskChrome783493"), "The actual Chrome page did not receive background input");
-            }
-            var exitDeadline = DateTime.UtcNow.AddSeconds(15);
-            while (!File.Exists(resultPath) && DateTime.UtcNow < exitDeadline) await Task.Delay(100);
-            Assert.IsTrue(File.Exists(resultPath), "Browser source did not exit after the view disconnected");
-            Assert.AreEqual("0", (await File.ReadAllTextAsync(resultPath)).Trim(), "Browser source failed during cleanup");
-            await Tool(mcp, 3, "desktop_stop", new JsonObject());
-        }
-        finally
-        {
-            var cleanupDeadline = DateTime.UtcNow.AddSeconds(10);
-            while (!File.Exists(resultPath) && DateTime.UtcNow < cleanupDeadline) await Task.Delay(100);
-            try { mcp.StandardInput.Close(); } catch (IOException) { }
-            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
-            if (File.Exists(resultPath)) File.Delete(resultPath);
-            if (File.Exists(resultPath + ".pid")) File.Delete(resultPath + ".pid");
-        }
-    }
-
-    [TestMethod, Timeout(120000)]
-    public async Task RealChromeBridgeSelectsAndRestoresWithoutFocusingWindow()
-    {
-        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
-        var bridgeExe = Environment.GetEnvironmentVariable("BGDESK_BROWSER_BRIDGE_EXE") ?? throw new AssertFailedException("BGDESK_BROWSER_BRIDGE_EXE missing");
-        using var mcp = Process.Start(new ProcessStartInfo(exe) {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
-            RedirectStandardError = true, ArgumentList = { "mcp" } })!;
-        try
-        {
-            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"]="2025-03-26",
-                ["capabilities"]=new JsonObject(), ["clientInfo"]=new JsonObject { ["name"]="bridge-e2e", ["version"]="1" } });
-            var session = Process.GetCurrentProcess().SessionId;
-            var until = DateTime.UtcNow.AddSeconds(35);
-            int hostPid = 0;
-            while (DateTime.UtcNow < until)
-            {
-                var candidates = Process.GetProcessesByName("notepad-browser-bridge");
-                try { hostPid = candidates.Where(p => p.SessionId != session &&
-                    string.Equals(p.MainModule?.FileName, Path.GetFullPath(bridgeExe), StringComparison.OrdinalIgnoreCase))
-                    .Select(p => p.Id).FirstOrDefault(); }
-                finally { foreach (var p in candidates) p.Dispose(); }
-                if (hostPid != 0 && File.Exists(BridgePath(hostPid))) break;
-                await Task.Delay(500);
-            }
-            Assert.AreNotEqual(0, hostPid, "Chrome did not connect the disposable native host. The browser may not permit loading unpacked extensions via command line.");
-            var snapshot = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-            var tabs = snapshot["tabs"]!.AsArray();
-            var active = tabs.FirstOrDefault(t => (bool?)t?["active"] == true && ((string?)t?["url"])?.StartsWith("https://example.") == true);
-            Assert.IsNotNull(active, "Disposable Chrome active tab is missing");
-            var windowId = (long)active!["window_id"]!;
-            var inactive = tabs.FirstOrDefault(t => (long?)t?["window_id"] == windowId && (bool?)t?["active"] == false && ((string?)t?["url"])?.StartsWith("https://example.") == true);
-            Assert.IsNotNull(inactive, "Disposable Chrome inactive tab is missing");
-            var tabId = (long)inactive!["id"]!; var url = (string)inactive["url"]!; var lease = Guid.NewGuid().ToString("N");
-            BridgeCall(hostPid, new JsonObject { ["operation"]="select_without_focus", ["window_id"]=windowId, ["tab_id"]=tabId, ["url"]=url, ["lease"]=lease });
-            BridgeCall(hostPid, new JsonObject { ["operation"]="check_without_focus", ["window_id"]=windowId, ["url"]=url, ["lease"]=lease });
-            var restored = BridgeCall(hostPid, new JsonObject { ["operation"]="restore_without_focus", ["window_id"]=windowId, ["lease"]=lease });
-            Assert.AreEqual(true, (bool?)restored["restored"], restored.ToJsonString());
-            var after = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-            Assert.AreEqual(true, (bool?)after["tabs"]!.AsArray().First(t => (long?)t?["id"] == (long)active["id"]! )!["active"]);
-            var secondLease = Guid.NewGuid().ToString("N");
-            BridgeCall(hostPid, new JsonObject { ["operation"]="select_without_focus", ["window_id"]=windowId, ["tab_id"]=tabId, ["url"]=url, ["lease"]=secondLease });
-            BridgeCall(hostPid, new JsonObject { ["operation"]="activate", ["url"]=(string)active["url"]! });
-            var preserved = BridgeCall(hostPid, new JsonObject { ["operation"]="restore_without_focus", ["window_id"]=windowId, ["lease"]=secondLease });
-            Assert.AreEqual(false, (bool?)preserved["restored"], "A later tab selection must not be overwritten");
-            Assert.AreEqual("selection_changed", (string?)preserved["reason"]);
-            var afterChange = BridgeCall(hostPid, new JsonObject { ["operation"]="snapshot" });
-            Assert.AreEqual(true, (bool?)afterChange["tabs"]!.AsArray().First(t => (long?)t?["id"] == (long)active["id"]! )!["active"]);
-        }
-        finally
-        {
-            try { mcp.StandardInput.Close(); } catch (IOException) { }
-            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
-        }
-    }
-
-    static string BridgePath(int pid) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NotepadManager", "BrowserBridge", $"bridge-{pid}.json");
-    static JsonObject BridgeCall(int pid, JsonObject request)
-    {
-        var endpoint = JsonNode.Parse(File.ReadAllText(BridgePath(pid)))!;
-        var id = Guid.NewGuid().ToString("N"); request["id"] = id;
-        var bytes = Encoding.UTF8.GetBytes(new JsonObject { ["token"]=(string)endpoint["token"]!, ["request"]=request }.ToJsonString());
-        using var client = new TcpClient("127.0.0.1", (int)endpoint["port"]!);
-        using var stream = client.GetStream(); stream.ReadTimeout = 5000;
-        using var writer = new BinaryWriter(stream, Encoding.UTF8, true); using var reader = new BinaryReader(stream, Encoding.UTF8, true);
-        writer.Write(bytes.Length); writer.Write(bytes); writer.Flush();
-        var size = reader.ReadInt32(); Assert.IsTrue(size > 0 && size <= 1_048_576);
-        var data = reader.ReadBytes(size); Assert.AreEqual(size, data.Length);
-        var response = JsonNode.Parse(data)!.AsObject();
-        Assert.AreEqual(id, (string?)response["id"]); Assert.AreEqual(true, (bool?)response["ok"], response.ToJsonString());
-        return response;
     }
 
     [TestMethod, Timeout(60000)]
@@ -841,6 +579,7 @@ public class BgDeskConsoleEndToEndTests
     [StructLayout(LayoutKind.Sequential)] struct NativePoint { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [StructLayout(LayoutKind.Sequential)] struct LastInputInfo { public uint Size, Time; }

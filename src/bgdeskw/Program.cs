@@ -21,10 +21,6 @@ static class Program
                 return SessionAction.Run(args);
             case "window-source" when args.Length == 5:
                 return WindowSource.Run(args[1], args[2], args[3], args[4]);
-            case "window-source-browser" when args.Length == 5:
-                return WindowSource.Run(args[1], args[2], args[3], args[4], browser: true);
-            case "browser-lease-watch" when args.Length == 1:
-                return BrowserWindowLease.Watch();
             case "window-handoff-watch" when args.Length == 1:
                 return WindowHandoff.Watch();
             case "window-view" when args.Length == 4:

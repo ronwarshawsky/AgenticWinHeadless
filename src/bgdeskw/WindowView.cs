@@ -100,9 +100,7 @@ internal sealed class WindowView : Form
         {
             if (!IsDisposed)
             {
-                if (error.Message == "The browser page changed during capture")
-                    _status.Text = "Page changed; waiting for a new frame";
-                else { _timer.Stop(); _status.Text = "Window unavailable: " + error.Message; }
+                _timer.Stop(); _status.Text = "Window unavailable: " + error.Message;
             }
         }
         finally { _refreshing = false; }

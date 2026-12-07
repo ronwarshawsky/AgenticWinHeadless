@@ -52,26 +52,16 @@
           <Component Id="Application" Guid="2990AB9D-93CB-478D-9C31-BE7C8EEB058A">
             <File Id="AgenticWinHeadlessExe" Name="agenticwinheadless.exe" Source="$(var.CliPath)" />
             <File Id="AgenticWinHeadlessHostExe" Name="bgdeskw.exe" Source="$(var.HostPath)" />
-            <File Id="BrowserHostManifest" Name="native-host.json" Source="$(sys.SOURCEFILEDIR)..\browser-extension\native-host.json" />
             <File Id="License" Name="LICENSE.txt" Source="$(sys.SOURCEFILEDIR)..\LICENSE" />
             <Shortcut Id="StartShortcut" Directory="AppMenu" Name="AgenticWinHeadless" Target="[#AgenticWinHeadlessExe]" Arguments="up" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
             <RemoveFolder Id="RemoveMenu" Directory="AppMenu" On="uninstall" />
             <RegistryValue Root="HKCU" Key="Software\AgenticWinHeadless\Installer" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
             <RegistryValue Root="HKCU" Key="Software\AgenticWinHeadless\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
-            <RegistryValue Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" Type="string" Value="[INSTALLFOLDER]native-host.json" />
-            <RegistryValue Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.agenticwinheadless.browser_bridge" Type="string" Value="[INSTALLFOLDER]native-host.json" />
           </Component>
-          <Directory Id="BrowserExtensionFolder" Name="browser-extension">
-            <Component Id="BrowserExtension" Guid="297F0FE0-BDDF-4522-83B5-8EFD563A3E41">
-              <File Id="BrowserExtensionManifest" Name="manifest.json" Source="$(sys.SOURCEFILEDIR)..\browser-extension\manifest.json" KeyPath="yes" />
-              <File Id="BrowserExtensionWorker" Name="worker.js" Source="$(sys.SOURCEFILEDIR)..\browser-extension\worker.js" />
-              <File Id="BrowserExtensionLicense" Name="NOTEPAD-MANAGER-LICENSE.txt" Source="$(sys.SOURCEFILEDIR)..\browser-extension\NOTEPAD-MANAGER-LICENSE.txt" />
-            </Component>
-          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder"><Directory Id="AppMenu" Name="AgenticWinHeadless" /></StandardDirectory>
-    <Feature Id="Main" Title="AgenticWinHeadless"><ComponentRef Id="Application" /><ComponentRef Id="BrowserExtension" /></Feature>
+    <Feature Id="Main" Title="AgenticWinHeadless"><ComponentRef Id="Application" /></Feature>
   </Package>
 </Wix>
