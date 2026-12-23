@@ -141,6 +141,12 @@ internal static class WindowSource
                                     break;
                                 }
                             }
+                            if (operation == "click" && browser?.TryPageClick(point) == true)
+                            {
+                                lastTarget = IntPtr.Zero;
+                                reply = new JsonObject { ["posted"] = true, ["route"] = "verified-browser-page" };
+                                break;
+                            }
                             var child = Virtual.Deepest(top, point);
                             if (GetAncestor(child, 2) != top) throw new InvalidOperationException("Input target is outside the selected window");
                             if ((string?)request["op"] == "click")
@@ -160,9 +166,22 @@ internal static class WindowSource
                             }
                             reply = new JsonObject { ["posted"] = true };
                             break;
+                        case "paste_text":
+                            var paste = (string?)request["text"] ?? throw new ArgumentException("Missing paste text");
+                            if (paste.Length > 4096 || paste.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')))
+                                throw new ArgumentException("Paste must contain at most 4096 text characters");
+                            if (browser?.TryPageText(paste.ReplaceLineEndings("\n")) != true)
+                                throw new InvalidOperationException("Click the verified browser document before pasting");
+                            reply = new JsonObject { ["posted"] = true, ["route"] = "verified-browser-page" };
+                            break;
                         case "text":
                             var text = (string?)request["text"] ?? throw new ArgumentException("Missing text");
                             if (text.Length > 4096 || text.Any(char.IsControl)) throw new ArgumentException("Text must contain at most 4096 printable characters");
+                            if (browser?.TryPageText(text) == true)
+                            {
+                                reply = new JsonObject { ["posted"] = true, ["route"] = "verified-browser-page" };
+                                break;
+                            }
                             CheckInputTarget(top, lastTarget);
                             foreach (var ch in text) Post(lastTarget, 0x0102, ch, 1);
                             reply = new JsonObject { ["posted"] = true };
@@ -182,6 +201,12 @@ internal static class WindowSource
                             if (chordKey is < 1 or > 255 || chordKey is 0x5b or 0x5c ||
                                 ((bool?)request["alt"] == true && chordKey is 0x09 or 0x73))
                                 throw new ArgumentException("Unsupported shortcut");
+                            if (chordKey == 13 && (bool?)request["ctrl"] != true && (bool?)request["alt"] != true &&
+                                browser?.TryPageLineBreak((bool?)request["shift"] == true) == true)
+                            {
+                                reply = new JsonObject { ["posted"] = true, ["route"] = "verified-browser-page" };
+                                break;
+                            }
                             CheckInputTarget(top, lastTarget);
                             var translatedChars = SendChord(lastTarget, (ushort)chordKey, (bool?)request["ctrl"] == true,
                                 (bool?)request["shift"] == true, (bool?)request["alt"] == true);

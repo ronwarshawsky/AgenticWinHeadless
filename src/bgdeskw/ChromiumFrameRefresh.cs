@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
+using System.Windows.Automation;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -17,6 +18,7 @@ internal sealed class ChromiumFrameRefresh : IDisposable
     IntPtr _window;
     readonly HashSet<int> _initialWindows = [];
     string? _tabId, _tabSession, _pageSession, _screencastSession;
+    string? _inputPageSession;
 
     internal static bool IsBrowser(Process process) => process.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) ||
         process.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase);
@@ -118,6 +120,124 @@ internal sealed class ChromiumFrameRefresh : IDisposable
         }
     }
 
+    // Use only the already consented, uniquely correlated browser page. UIA
+    // gives us a screen-space document rectangle, which must match the
+    // renderer's CSS viewport before its coordinates are trusted.
+    internal bool TryPageClick(Point screenPoint)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        return TryPageClickAsync(screenPoint, timeout.Token).GetAwaiter().GetResult();
+    }
+
+    async Task<bool> TryPageClickAsync(Point point, CancellationToken token)
+    {
+        await RefreshAsync(token);
+        _inputPageSession = null;
+        var page = _pageSession;
+        if (page is null) return false;
+        var metrics = await Command("Page.getLayoutMetrics", new(), page, token);
+        if (metrics["cssVisualViewport"] is not JsonObject viewport ||
+            (double?)viewport["clientWidth"] is not { } width ||
+            (double?)viewport["clientHeight"] is not { } height || width <= 1 || height <= 1) return false;
+        if (!GetWindowRect(_window, out var native)) return false;
+        System.Windows.Rect? match = null;
+        bool Valid(System.Windows.Rect rect)
+        {
+            if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2 || !rect.Contains(point.X, point.Y) ||
+                rect.Left < native.Left - 2 || rect.Top < native.Top - 2 ||
+                rect.Right > native.Right + 2 || rect.Bottom > native.Bottom + 2) return false;
+            var sx = rect.Width / width; var sy = rect.Height / height;
+            return sx >= .3 && sx <= 6 && Math.Abs(sx - sy) <= .025 * Math.Max(sx, sy);
+        }
+        bool ambiguous = false;
+        void Consider(System.Windows.Rect rect)
+        {
+            if (!Valid(rect)) return;
+            if (match is not null && match.Value != rect) ambiguous = true;
+            else match = rect;
+        }
+        try
+        {
+            var root = AutomationElement.FromHandle(_window);
+            if (root is not null)
+            {
+                var documents = root.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                foreach (AutomationElement document in documents) Consider(document.Current.BoundingRectangle);
+            }
+        }
+        catch (ElementNotAvailableException) { match = null; ambiguous = false; }
+        catch (InvalidOperationException) { match = null; ambiguous = false; }
+        if (ambiguous) return false;
+        if (match is null)
+        {
+            // Accessibility may not be enabled for an ordinary existing Chrome
+            // profile. The native render widget must belong to this exact HWND,
+            // contain the click, and match the attached page's CSS dimensions.
+            // Do not infer page coordinates from the browser chrome or desktop.
+            EnumChildWindows(_window, (candidate, _) =>
+            {
+                if (GetAncestor(candidate, 2) == _window && IsWindowVisible(candidate) &&
+                    Virtual.ClassOf(candidate) == "Chrome_RenderWidgetHostHWND" &&
+                    GetWindowRect(candidate, out var r) && r.Right > r.Left && r.Bottom > r.Top)
+                    Consider(new System.Windows.Rect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top));
+                return true;
+            }, IntPtr.Zero);
+        }
+        if (ambiguous) return false;
+        if (match is not { } bounds) return false;
+        var x = (point.X - bounds.Left) * width / bounds.Width;
+        var y = (point.Y - bounds.Top) * height / bounds.Height;
+        if (x < 0 || y < 0 || x >= width || y >= height || page != _pageSession) return false;
+        // Dispatch directly to the selected renderer, not the foreground HWND.
+        await Command("Input.dispatchMouseEvent", new() { ["type"]="mouseMoved", ["x"]=x, ["y"]=y }, page, token);
+        await Command("Input.dispatchMouseEvent", new() { ["type"]="mousePressed", ["x"]=x, ["y"]=y,
+            ["button"]="left", ["buttons"]=1, ["clickCount"]=1 }, page, token);
+        await Command("Input.dispatchMouseEvent", new() { ["type"]="mouseReleased", ["x"]=x, ["y"]=y,
+            ["button"]="left", ["buttons"]=0, ["clickCount"]=1 }, page, token);
+        _inputPageSession = page;
+        return true;
+    }
+
+    internal bool TryPageText(string text)
+    {
+        if (_inputPageSession is null) return false;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        return InsertPageTextAsync(text, timeout.Token).GetAwaiter().GetResult();
+    }
+
+    async Task<bool> InsertPageTextAsync(string text, CancellationToken token)
+    {
+        var selected = _inputPageSession;
+        await RefreshAsync(token);
+        if (selected is null || selected != _pageSession)
+            throw new InvalidOperationException("The selected browser page changed; click the intended control again");
+        await Command("Input.insertText", new() { ["text"] = text }, selected, token);
+        return true;
+    }
+
+    internal bool TryPageLineBreak(bool shift)
+    {
+        if (_inputPageSession is null || !shift) return false;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        return PageLineBreakAsync(timeout.Token).GetAwaiter().GetResult();
+    }
+
+    async Task<bool> PageLineBreakAsync(CancellationToken token)
+    {
+        var selected = _inputPageSession;
+        await RefreshAsync(token);
+        if (selected is null || selected != _pageSession)
+            throw new InvalidOperationException("The selected browser page changed; click the intended control again");
+        var key = new JsonObject { ["type"]="rawKeyDown", ["key"]="Enter", ["code"]="Enter",
+            ["modifiers"]=8, ["windowsVirtualKeyCode"]=13, ["nativeVirtualKeyCode"]=13 };
+        await Command("Input.dispatchKeyEvent", key, selected, token);
+        key["type"]="char"; key["text"]="\r"; key["unmodifiedText"]="\r";
+        await Command("Input.dispatchKeyEvent", key, selected, token);
+        key["type"]="keyUp"; key.Remove("text"); key.Remove("unmodifiedText");
+        await Command("Input.dispatchKeyEvent", key, selected, token);
+        return true;
+    }
     async Task RefreshAsync(CancellationToken token)
     {
         JsonObject? selected = null;
@@ -279,6 +399,10 @@ internal sealed class ChromiumFrameRefresh : IDisposable
 
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct UnicodeString { public ushort Length, MaximumLength; public IntPtr Buffer; }
+    delegate bool EnumChildProc(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int infoClass, IntPtr info, int infoLength, ref int returnLength);

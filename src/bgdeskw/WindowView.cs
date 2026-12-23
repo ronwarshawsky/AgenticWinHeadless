@@ -19,10 +19,13 @@ internal sealed class WindowView : Form
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     bool _refreshing;
     bool _inputError;
+    readonly bool _browser;
 
     WindowView(NamedPipeClientStream pipe, int pid)
     {
         _pipe = pipe;
+        try { using var source = Process.GetProcessById(pid); _browser = ChromiumFrameRefresh.IsBrowser(source); }
+        catch { _browser = false; }
         _input = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
         _output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         Text = $"Window view — PID {pid}"; Width = 1000; Height = 700; KeyPreview = true;
@@ -43,7 +46,21 @@ internal sealed class WindowView : Form
         };
         KeyDown += async (_, e) =>
         {
-            if ((e.Control || e.Alt) && e.KeyCode is not (Keys.ControlKey or Keys.Menu or Keys.ShiftKey))
+            // Ctrl+V is an explicit paste into this viewer. Read only this
+            // background session's clipboard and transfer the text in one
+            // scoped browser action, not as individual Enter key presses.
+            if (_browser && e.Control && !e.Alt && e.KeyCode == Keys.V)
+            {
+                e.Handled = true; e.SuppressKeyPress = true;
+                try
+                {
+                    if (Clipboard.ContainsText()) await Act(new JsonObject { ["op"] = "paste_text", ["text"] = Clipboard.GetText() });
+                    else { _inputError = true; _status.Text = "No text in the background clipboard"; }
+                }
+                catch (Exception error) { _inputError = true; _status.Text = "Paste unavailable: " + error.Message; }
+                return;
+            }
+            if ((e.Control || e.Alt || (e.Shift && e.KeyCode == Keys.Enter)) && e.KeyCode is not (Keys.ControlKey or Keys.Menu or Keys.ShiftKey))
             {
                 e.Handled = true; e.SuppressKeyPress = true;
                 await Act(new JsonObject { ["op"] = "chord", ["key"] = (int)e.KeyCode,
