@@ -22,7 +22,7 @@ internal static class WindowSource
             using var target = Process.GetProcessById(pid);
             var top = new IntPtr(rawHandle);
             Validate(target, start, top);
-            using var handoff = WindowHandoff.Begin(target, top);
+            using var earlyHandoff = ChromiumFrameRefresh.IsBrowser(target) ? null : WindowHandoff.Begin(target, top);
             using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -31,25 +31,77 @@ internal static class WindowSource
             // the viewer disconnects; a broken-pipe flush would mask successful restoration.
             var input = new StreamReader(pipe, new UTF8Encoding(false), leaveOpen: true);
             var output = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            string? firstLine = null;
+            ChromiumFrameRefresh? browser = null;
+            WindowHandoff? browserHandoff = null;
+            try
+            {
+                if (earlyHandoff is null)
+                {
+                    firstLine = input.ReadLine();
+                    if (firstLine is null) return 0;
+                    // Connect while the browser is still visible so its own connection
+                    // approval prompt can be answered before the window is parked.
+                    var preferredForeground = GetForegroundWindow();
+                    browser = ChromiumFrameRefresh.Open(target, top) ?? throw new InvalidOperationException("Browser connection is unavailable");
+                    Validate(target, start, top);
+                    if (!PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero))
+                        throw new IOException("The window viewer disconnected before browser handoff");
+                    browserHandoff = WindowHandoff.Begin(target, top, preferredForeground);
+                    browser.SelectParkedWindow();
+                    browserHandoff.EnsureParked();
+                }
+            }
+            catch (Exception error)
+            {
+                try { browserHandoff?.Dispose(); }
+                catch (Exception restoreError) { error = new IOException(error.Message + " Window restoration failed: " + restoreError.Message, error); }
+                browser?.Dispose();
+                output.WriteLine(new JsonObject { ["error"] = error.Message }.ToJsonString());
+                return 1;
+            }
+            using var browserConnection = browser;
+            using var browserWindow = browserHandoff;
+            var handoff = earlyHandoff ?? browserHandoff ?? throw new InvalidOperationException("Window handoff did not start");
             IntPtr lastTarget = IntPtr.Zero;
+            IntPtr previousForeground = IntPtr.Zero;
+            uint previousUserInput = 0;
+            long lastPostedAt = 0;
             while (true)
             {
                 string? line;
-                try { line = input.ReadLine(); }
+                try { line = firstLine ?? input.ReadLine(); firstLine = null; }
                 catch (IOException) { break; }
                 if (line is null) break;
+                var browserFrame = false;
                 try
                 {
                     var request = JsonNode.Parse(line)?.AsObject() ?? throw new ArgumentException("Invalid request");
+                    browserFrame = browser is not null && (string?)request["op"] == "frame";
                     Validate(target, start, top);
                     handoff.EnsureParked();
-                    if ((string?)request["op"] != "frame" && GetForegroundWindow() == top)
+                    // Do not confuse an activation caused by our own recent posted
+                    // messages with the user's deliberate takeover. Reclaim focus
+                    // only from the exact still-parked HWND, while real input is
+                    // unchanged and the previous foreground window is known.
+                    var operation = (string?)request["op"];
+                    if (GetForegroundWindow() == top && lastPostedAt != 0 &&
+                        Environment.TickCount64 - lastPostedAt <= 3000)
+                        handoff.RestoreForegroundAfterOwnInput(previousForeground, previousUserInput);
+                    if (operation != "frame" && GetForegroundWindow() == top)
                         throw new InvalidOperationException("The source application is in use on the regular desktop; return control before acting");
+                    if (operation != "frame")
+                    {
+                        previousForeground = GetForegroundWindow();
+                        lastPostedAt = previousForeground != IntPtr.Zero &&
+                            WindowHandoff.TryLastRealInput(out previousUserInput) ? Environment.TickCount64 : 0;
+                    }
                     JsonObject reply;
                     switch ((string?)request["op"])
                     {
                         case "frame":
                         {
+                            browser?.Refresh();
                             var bounds = Bounds(top);
                             using var image = new Bitmap(bounds.Width, bounds.Height);
                             using (var graphics = Graphics.FromImage(image))
@@ -137,6 +189,14 @@ internal static class WindowSource
                             break;
                         default: throw new ArgumentException("Unsupported view operation");
                     }
+                    if (operation != "frame" && lastPostedAt != 0)
+                    {
+                        // Give an asynchronous window activation a chance to settle.
+                        // No user pointer/keyboard event is generated here.
+                        Thread.Sleep(40);
+                        if (GetForegroundWindow() == top)
+                            handoff.RestoreForegroundAfterOwnInput(previousForeground, previousUserInput);
+                    }
                     reply["source_foreground"] = GetForegroundWindow() == top;
                     if (lastTarget != IntPtr.Zero) reply["input_class"] = Virtual.ClassOf(lastTarget);
                     if (lastTarget != IntPtr.Zero)
@@ -147,7 +207,12 @@ internal static class WindowSource
                     }
                     output.WriteLine(reply.ToJsonString());
                 }
-                catch (Exception error) { output.WriteLine(new JsonObject { ["error"] = error.Message }.ToJsonString()); }
+                catch (Exception error)
+                {
+                    try { output.WriteLine(new JsonObject { ["error"] = error.Message }.ToJsonString()); }
+                    catch (IOException) { break; } // The viewer can close while a frame is being captured.
+                    if (browserFrame) break; // Return the source window when browser rendering is no longer reliable.
+                }
             }
             return 0;
         }
@@ -161,8 +226,9 @@ internal static class WindowSource
         if (!IsWindow(top) || GetAncestor(top, 2) != top || GetWindowThreadProcessId(top, out var pid) == 0 || pid != target.Id)
             throw new InvalidOperationException("Target window exited or changed");
         if (!IsWindowVisible(top) || IsIconic(top)) throw new InvalidOperationException("Target window is hidden or minimized");
-        if (DwmGetWindowAttribute(top, 14, out var cloaked, sizeof(int)) != 0 || cloaked != 0)
-            throw new InvalidOperationException("Target window is cloaked or its visibility cannot be verified");
+        var visibilityStatus = DwmGetWindowAttribute(top, 14, out var cloaked, sizeof(int));
+        if (visibilityStatus != 0) throw new InvalidOperationException($"Target window visibility cannot be verified (DWM status 0x{visibilityStatus:X8})");
+        if (cloaked != 0) throw new InvalidOperationException($"Target window is cloaked (DWM flags 0x{cloaked:X})");
     }
 
     static void CheckInputTarget(IntPtr top, IntPtr target)
@@ -225,4 +291,6 @@ internal static class WindowSource
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint map);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
     static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, IntPtr buffer, uint size, IntPtr read, IntPtr available, IntPtr remaining);
 }

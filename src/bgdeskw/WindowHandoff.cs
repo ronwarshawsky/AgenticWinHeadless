@@ -18,7 +18,7 @@ internal sealed class WindowHandoff : IDisposable
     WindowHandoff(IntPtr window, Placement original, Point originalPosition, Point parked, Mutex mutex, Process watcher)
         => (_window, _original, _originalPosition, _parked, _mutex, _watcher) = (window, original, originalPosition, parked, mutex, watcher);
 
-    internal static WindowHandoff Begin(Process target, IntPtr window)
+    internal static WindowHandoff Begin(Process target, IntPtr window, IntPtr preferredForeground = default)
     {
         var mutex = new Mutex(true, $@"Local\agenticwinheadless-handoff-{target.Id}-{target.StartTime.ToUniversalTime().Ticks}-{window.ToInt64()}", out var acquired);
         if (!acquired) { mutex.Dispose(); throw new InvalidOperationException("This window already has a background handoff"); }
@@ -46,14 +46,19 @@ internal sealed class WindowHandoff : IDisposable
             watcher.StandardInput.Close();
             if (watcher.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult() != "ready" || watcher.HasExited)
                 throw new IOException("Window recovery did not start");
+            // Chrome's consent dialog can reactivate the browser. Release focus while it is
+            // still visible; Windows may refuse activation transfers from a parked window.
+            if (HasSourceForeground(window) && !MoveForegroundAway(window, screen, preferredForeground))
+                throw new InvalidOperationException("Could not release keyboard focus from the handed-off application");
             if (original.showCmd == 3) { ShowWindow(window, 4); altered = true; } // Restore without activation.
             var moved = SetWindowPos(window, IntPtr.Zero, parked.X, parked.Y, 0, 0, 0x0001 | 0x0004 | 0x0010);
             altered |= moved;
             if (!moved ||
                 !GetWindowRect(window, out var after) || after.left != parked.X || after.top != parked.Y || screen.IntersectsWith(Rectangle.FromLTRB(after.left, after.top, after.right, after.bottom)))
                 throw new InvalidOperationException("The application could not be moved out of the visible desktop");
-            if (GetForegroundWindow() == window && !MoveForegroundAway(window, screen))
+            if (HasSourceForeground(window) && !MoveForegroundAway(window, screen, preferredForeground))
                 throw new InvalidOperationException("Could not release keyboard focus from the handed-off application");
+            if (IsCloaked(window)) throw new InvalidOperationException("The handed-off window is on an inactive virtual desktop; select its original desktop and retry");
             return new WindowHandoff(window, original, originalPosition, parked, mutex, watcher);
         }
         catch
@@ -80,6 +85,29 @@ internal sealed class WindowHandoff : IDisposable
             throw new InvalidOperationException("The source window moved during handoff; return control and start again");
     }
 
+    // A posted input can asynchronously activate the off-screen application.
+    // Only return focus to the exact window that held it immediately before
+    // that background operation; never search another desktop or unrelated
+    // window in this recovery path.
+    internal bool RestoreForegroundAfterOwnInput(IntPtr previous, uint inputTick)
+    {
+        EnsureParked();
+        if (!HasSourceForeground(_window)) return true;
+        if (previous == IntPtr.Zero || previous == _window ||
+            !TryLastRealInput(out var now) || now != inputTick) return false;
+        return MoveForegroundAway(_window, SystemInformation.VirtualScreen, previous, allowAlternates: false, requiredInputTick: inputTick);
+    }
+
+    internal static bool TryLastRealInput(out uint tick)
+    {
+        var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+        tick = 0;
+        if (!GetLastInputInfo(ref info)) return false;
+        tick = info.Time;
+        return true;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct LastInputInfo { public uint Size, Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInputInfo info);
     static bool Restore(IntPtr window, Point parked, Placement original, Point originalPosition)
     {
         if (!IsWindow(window)) return true;
@@ -126,30 +154,81 @@ internal sealed class WindowHandoff : IDisposable
         catch (Exception) { return 1; }
     }
 
-    static bool MoveForegroundAway(IntPtr source, Rectangle screen)
+    // IsWindowVisible is also true for windows on a different virtual desktop.
+    // Never activate one: Windows would switch the user's desktop and cloak the source.
+    static bool IsCloaked(IntPtr hwnd) => DwmGetWindowAttribute(hwnd, 14, out var cloaked, sizeof(int)) != 0 || cloaked != 0;
+
+    static bool HasSourceForeground(IntPtr source)
     {
-        IntPtr next = IntPtr.Zero;
-        EnumWindows((hwnd, _) =>
+        var foreground = GetForegroundWindow();
+        return foreground == source || (foreground != IntPtr.Zero && GetAncestor(foreground, 3) == source);
+    }
+
+    static bool MoveForegroundAway(IntPtr source, Rectangle screen, IntPtr preferred, bool allowAlternates = true, uint? requiredInputTick = null)
+    {
+        if (!HasSourceForeground(source)) return true;
+        bool Eligible(IntPtr hwnd)
         {
-            if (hwnd == source || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, out var r) ||
-                !screen.IntersectsWith(Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom))) return true;
-            next = hwnd; return false;
+            if (hwnd == IntPtr.Zero || hwnd == source || GetAncestor(hwnd, 3) == source ||
+                !IsWindow(hwnd) || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsIconic(hwnd) || IsCloaked(hwnd) ||
+                GetWindow(hwnd, 4) != IntPtr.Zero || !GetWindowRect(hwnd, out var r)) return false;
+            return screen.IntersectsWith(Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom));
+        }
+        var candidates = new List<IntPtr>();
+        if (Eligible(preferred)) candidates.Add(preferred);
+        if (allowAlternates) EnumWindows((hwnd, _) =>
+        {
+            if (Eligible(hwnd) && !candidates.Contains(hwnd)) candidates.Add(hwnd);
+            return true;
         }, IntPtr.Zero);
-        if (next == IntPtr.Zero) return false;
-        var foregroundThread = GetWindowThreadProcessId(source, out _);
-        var currentThread = GetCurrentThreadId();
-        var attached = foregroundThread != currentThread && AttachThreadInput(currentThread, foregroundThread, true);
-        try { SetForegroundWindow(next); }
-        finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
-        return GetForegroundWindow() != source;
+
+        bool Confirm()
+        {
+            // Foreground activation can be asynchronous across application threads.
+            for (var i = 0; i < 5; i++)
+            {
+                if (GetForegroundWindow() != IntPtr.Zero && !HasSourceForeground(source)) return true;
+                Thread.Sleep(30);
+            }
+            return false;
+        }
+
+        bool UserInputUnchanged() => requiredInputTick is null ||
+            TryLastRealInput(out var tick) && tick == requiredInputTick;
+        foreach (var next in candidates.Take(8))
+        {
+            if (!HasSourceForeground(source)) return true;
+            if (!Eligible(next)) continue;
+            if (!UserInputUnchanged()) return false;
+            SetForegroundWindow(next);
+            if (Confirm()) return true;
+            var current = GetCurrentThreadId();
+            var active = GetWindowThreadProcessId(GetForegroundWindow(), out _);
+            var destination = GetWindowThreadProcessId(next, out _);
+            var attachedActive = active != 0 && active != current && AttachThreadInput(current, active, true);
+            var attachedDestination = destination != 0 && destination != current && destination != active &&
+                AttachThreadInput(current, destination, true);
+            try { if (UserInputUnchanged()) SetForegroundWindow(next); }
+            finally
+            {
+                if (attachedDestination) AttachThreadInput(current, destination, false);
+                if (attachedActive) AttachThreadInput(current, active, false);
+            }
+            if (Confirm()) return true;
+        }
+        return !HasSourceForeground(source) && GetForegroundWindow() != IntPtr.Zero;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
     [StructLayout(LayoutKind.Sequential)] struct Placement { public int length, flags, showCmd; public Point min, max; public Rect normal; }
     delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr data);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr hwnd, ref Placement placement);

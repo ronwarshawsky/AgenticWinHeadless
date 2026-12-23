@@ -192,6 +192,18 @@ public class BgDeskConsoleEndToEndTests
         Assert.IsTrue(browser.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) || browser.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase));
         var hwnd = new IntPtr(hwndValue);
         Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        var peerValue = long.Parse(Environment.GetEnvironmentVariable("BGDESK_PEER_HWND") ?? "0");
+        var peer = new IntPtr(peerValue);
+        var peerOriginal = new NativeRect();
+        if (peerValue != 0)
+        {
+            Assert.IsTrue(GetWindowRect(peer, out peerOriginal));
+            var fixtureBounds = $"target=({original.Left},{original.Top},{original.Right},{original.Bottom}) peer=({peerOriginal.Left},{peerOriginal.Top},{peerOriginal.Right},{peerOriginal.Bottom})";
+            Assert.AreEqual(original.Left, peerOriginal.Left, "The fixture windows must overlap: " + fixtureBounds);
+            Assert.AreEqual(original.Top, peerOriginal.Top, "The fixture windows must overlap: " + fixtureBounds);
+            Assert.AreEqual(original.Right, peerOriginal.Right, "The fixture windows must have the same width: " + fixtureBounds);
+            Assert.AreEqual(original.Bottom, peerOriginal.Bottom, "The fixture windows must have the same height: " + fixtureBounds);
+        }
         using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
         var viewerPid = 0;
@@ -229,6 +241,25 @@ public class BgDeskConsoleEndToEndTests
                 await Task.Delay(500);
             }
             Assert.IsTrue(before.R > 160 && before.G < 90, $"Initial browser pixels were not red: {before}");
+            await Tool(mcp, 11, "scroll", new JsonObject { ["x"] = x, ["y"] = y, ["direction"] = "down", ["amount"] = 4 });
+            var scrollDeadline = DateTime.UtcNow.AddSeconds(15);
+            var scrolled = before;
+            while (DateTime.UtcNow < scrollDeadline)
+            {
+                await Task.Delay(500);
+                scrolled = await ReadPixel(12);
+                if (scrolled.B > 150 && scrolled.R < 90) break;
+            }
+            Assert.IsTrue(scrolled.B > 150 && scrolled.R < 90, $"Browser view did not scroll: {scrolled}");
+            await Tool(mcp, 13, "scroll", new JsonObject { ["x"] = x, ["y"] = y, ["direction"] = "up", ["amount"] = 4 });
+            var resetDeadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < resetDeadline)
+            {
+                await Task.Delay(500);
+                before = await ReadPixel(14);
+                if (before.R > 160 && before.G < 90) break;
+            }
+            Assert.IsTrue(before.R > 160 && before.G < 90, $"Browser view did not return to its initial position: {before}");
             await Tool(mcp, 5, "click", new JsonObject { ["x"] = x, ["y"] = y });
             var until = DateTime.UtcNow.AddSeconds(15);
             System.Drawing.Color after = default;
@@ -238,13 +269,44 @@ public class BgDeskConsoleEndToEndTests
                 if (after.G > 150 && after.R < 90) break;
                 await Task.Delay(500);
             }
-            Assert.IsTrue(after.G > 150 && after.R < 90, $"Browser view did not update after the click: {after}");
+            var clickedTitle = new StringBuilder(256);
+            GetWindowText(hwnd, clickedTitle, clickedTitle.Capacity);
+            Assert.IsTrue(after.G > 150 && after.R < 90, $"Browser view did not update after the click: {after}; target title: {clickedTitle}");
+            var typingForeground = GetForegroundWindow();
+            var typingResult = await Tool(mcp, 9, "type", new JsonObject { ["text"] = "x" });
+            var navigationDeadline = DateTime.UtcNow.AddSeconds(20);
+            var navigated = false;
+            System.Drawing.Color navigatedColor = default;
+            while (DateTime.UtcNow < navigationDeadline)
+            {
+                await Task.Delay(500);
+                navigatedColor = await ReadPixel(10);
+                var title = new StringBuilder(256);
+                GetWindowText(hwnd, title, title.Capacity);
+                navigated = title.ToString().Contains("fixture navigated", StringComparison.Ordinal);
+                if (navigated && navigatedColor.R > 180 && navigatedColor.G > 150 && navigatedColor.B < 90) break;
+            }
+            var finalTitle = new StringBuilder(256);
+            GetWindowText(hwnd, finalTitle, finalTitle.Capacity);
+            Assert.IsTrue(navigated, $"Text input did not trigger the fixture's real navigation; target title: {finalTitle}; " +
+                $"source foreground: {typingForeground == hwnd}; tool result: {typingResult.ToJsonString()}");
+            Assert.IsTrue(navigatedColor.R > 180 && navigatedColor.G > 150 && navigatedColor.B < 90,
+                $"Browser view did not update after navigation: {navigatedColor}");
             await Tool(mcp, 7, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid });
             viewerPid = 0;
             Assert.IsTrue(GetWindowRect(hwnd, out var restored));
             Assert.AreEqual(original.Left, restored.Left);
             Assert.AreEqual(original.Top, restored.Top);
             Assert.IsFalse(browser.HasExited);
+            if (peerValue != 0)
+            {
+                Assert.IsTrue(GetWindowRect(peer, out var peerAfter));
+                Assert.AreEqual(peerOriginal.Left, peerAfter.Left, "The other browser window moved");
+                Assert.AreEqual(peerOriginal.Top, peerAfter.Top, "The other browser window moved");
+                var peerTitle = new StringBuilder(256);
+                GetWindowText(peer, peerTitle, peerTitle.Capacity);
+                StringAssert.Contains(peerTitle.ToString(), "BgDesk overlapping peer fixture");
+            }
         }
         finally
         {
@@ -256,6 +318,164 @@ public class BgDeskConsoleEndToEndTests
             if (!string.IsNullOrWhiteSpace(error)) Console.WriteLine("Handoff diagnostics: " + error);
         }
     }
+
+    [TestMethod, Timeout(120000)]
+    public async Task NativeBrowserViewPreservesFocusWithoutInput()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwnd = new IntPtr(long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0"));
+        Assert.AreNotEqual(hwnd, GetForegroundWindow(), "The fixture window must begin in the background");
+        var before = await FixtureDocumentHasFocus("BgDesk disposable browser fixture");
+        Assert.IsFalse(before, "The covered fixture must begin unfocused");
+        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        var viewerPid = 0;
+        try
+        {
+            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
+                ["clientInfo"] = new JsonObject { ["name"] = "browser-focus-e2e", ["version"] = "1" } });
+            var opened = await Tool(mcp, 2, "open_window_view", new JsonObject { ["pid"] = pid, ["hwnd"] = hwnd.ToInt64() });
+            var match = Regex.Match((string)opened["content"]![0]!["text"]!, @"viewer pid (\d+)");
+            Assert.IsTrue(match.Success, opened.ToJsonString());
+            viewerPid = int.Parse(match.Groups[1].Value);
+            await Tool(mcp, 3, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid });
+            viewerPid = 0;
+            Assert.AreNotEqual(hwnd, GetForegroundWindow(), "The browser unexpectedly became the foreground window");
+            Assert.AreEqual(before, await FixtureDocumentHasFocus("BgDesk disposable browser fixture"), "The browser focus state changed after the view closed without input");
+        }
+        finally
+        {
+            if (viewerPid != 0) { try { await Tool(mcp, 4, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid }); } catch { } }
+            mcp.StandardInput.Close();
+            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
+        }
+    }
+
+    static async Task<bool> FixtureDocumentHasFocus(string title)
+    {
+        var profile = Environment.GetEnvironmentVariable("BGDESK_TEST_PROFILE") ?? throw new AssertFailedException("Disposable browser profile missing");
+        var port = int.Parse((await File.ReadAllLinesAsync(Path.Combine(profile, "DevToolsActivePort")))[0]);
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        JsonNode? target = null;
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (target is null && DateTime.UtcNow < deadline)
+        {
+            var targets = JsonNode.Parse(await http.GetStringAsync($"http://127.0.0.1:{port}/json/list"))!.AsArray();
+            target = targets.SingleOrDefault(item => (string?)item?["title"] == title);
+            if (target is null) await Task.Delay(200);
+        }
+        Assert.IsNotNull(target, "The disposable browser fixture did not appear in its debugging target list");
+        using var socket = new System.Net.WebSockets.ClientWebSocket();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await socket.ConnectAsync(new Uri((string)target["webSocketDebuggerUrl"]!), timeout.Token);
+        await socket.SendAsync(Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"document.hasFocus()\",\"returnByValue\":true}}"),
+            System.Net.WebSockets.WebSocketMessageType.Text, true, timeout.Token);
+        var bytes = new byte[8192];
+        while (true)
+        {
+            using var buffer = new MemoryStream();
+            System.Net.WebSockets.WebSocketReceiveResult part;
+            do { part = await socket.ReceiveAsync(bytes, timeout.Token); buffer.Write(bytes, 0, part.Count); } while (!part.EndOfMessage);
+            var response = JsonNode.Parse(buffer.ToArray())!;
+            if ((int?)response["id"] == 1) return (bool)response["result"]!["result"]!["value"]!;
+        }
+    }
+
+    [TestMethod, Timeout(60000)]
+    public async Task NativeBrowserWithoutDebuggingReportsSetupAndDoesNotMoveWindow()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwnd = new IntPtr(long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0"));
+        using var browser = Process.GetProcessById(pid);
+        Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        try
+        {
+            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
+                ["clientInfo"] = new JsonObject { ["name"] = "browser-setup-e2e", ["version"] = "1" } });
+            var response = await Request(mcp, 2, "tools/call", new JsonObject { ["name"] = "open_window_view",
+                ["arguments"] = new JsonObject { ["pid"] = pid, ["hwnd"] = hwnd.ToInt64() } });
+            var result = response["result"]!;
+            Assert.AreEqual(true, (bool?)result["isError"], result.ToJsonString());
+            var inspect = browser.ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase) ? "edge://inspect" : "chrome://inspect/#remote-debugging";
+            StringAssert.Contains((string)result["content"]![0]!["text"]!, inspect);
+            Assert.IsTrue(GetWindowRect(hwnd, out var after));
+            Assert.AreEqual(original.Left, after.Left);
+            Assert.AreEqual(original.Top, after.Top);
+            Assert.IsFalse(browser.HasExited);
+        }
+        finally
+        {
+            mcp.StandardInput.Close();
+            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
+        }
+    }
+
+    [TestMethod, Timeout(120000)]
+    public async Task NativeBrowserRendererCrashRestoresWindow()
+    {
+        var exe = Environment.GetEnvironmentVariable("BGDESK_TEST_EXE") ?? throw new AssertFailedException("BGDESK_TEST_EXE missing");
+        var profile = Environment.GetEnvironmentVariable("BGDESK_TEST_PROFILE") ?? throw new AssertFailedException("Disposable browser profile missing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_PID") ?? "0");
+        var hwnd = new IntPtr(long.Parse(Environment.GetEnvironmentVariable("BGDESK_CHROME_HWND") ?? "0"));
+        using var browser = Process.GetProcessById(pid);
+        Assert.IsTrue(GetWindowRect(hwnd, out var original));
+        var port = int.Parse((await File.ReadAllLinesAsync(Path.Combine(profile, "DevToolsActivePort")))[0]);
+        using var mcp = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, ArgumentList = { "mcp" } })!;
+        var viewerPid = 0;
+        try
+        {
+            await Request(mcp, 1, "initialize", new JsonObject { ["protocolVersion"] = "2025-03-26", ["capabilities"] = new JsonObject(),
+                ["clientInfo"] = new JsonObject { ["name"] = "browser-crash-e2e", ["version"] = "1" } });
+            var opened = await Tool(mcp, 2, "open_window_view", new JsonObject { ["pid"] = pid, ["hwnd"] = hwnd.ToInt64() });
+            var match = Regex.Match((string)opened["content"]![0]!["text"]!, @"viewer pid (\d+)");
+            Assert.IsTrue(match.Success, opened.ToJsonString());
+            viewerPid = int.Parse(match.Groups[1].Value);
+            Assert.IsTrue(GetWindowRect(hwnd, out var parked));
+            Assert.AreNotEqual(original.Left, parked.Left);
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            var targets = JsonNode.Parse(await http.GetStringAsync($"http://127.0.0.1:{port}/json/list"))!.AsArray();
+            var fixture = targets.Single(item => (string?)item?["title"] == "BgDesk disposable browser fixture")!;
+            using (var socket = new System.Net.WebSockets.ClientWebSocket())
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await socket.ConnectAsync(new Uri((string)fixture["webSocketDebuggerUrl"]!), timeout.Token);
+                var request = Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"Page.crash\"}");
+                await socket.SendAsync(request, System.Net.WebSockets.WebSocketMessageType.Text, true, timeout.Token);
+            }
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            var restored = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(250);
+                restored = GetWindowRect(hwnd, out var current) && current.Left == original.Left && current.Top == original.Top;
+                if (restored) break;
+            }
+            Assert.IsTrue(restored, "The browser window was not restored after the disposable renderer crashed");
+            Assert.IsFalse(browser.HasExited, "Renderer failure should not close the browser process");
+            var shot = await Tool(mcp, 3, "screenshot", new JsonObject());
+            var image = shot["content"]!.AsArray().First(c => (string?)c?["type"] == "image")!;
+            if (Environment.GetEnvironmentVariable("BGDESK_TEST_SCREENSHOT") is { Length: > 0 } path)
+                await File.WriteAllBytesAsync(path, Convert.FromBase64String((string)image["data"]!));
+            await Tool(mcp, 4, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid });
+            viewerPid = 0;
+        }
+        finally
+        {
+            if (viewerPid != 0) { try { await Tool(mcp, 5, "close_window_view", new JsonObject { ["viewer_pid"] = viewerPid }); } catch { } }
+            mcp.StandardInput.Close();
+            try { await mcp.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch (TimeoutException) { mcp.Kill(); await mcp.WaitForExitAsync(); }
+        }
+    }
+
 
     [TestMethod, Timeout(30000)]
     public async Task StatusToolReportsLiveSessionWithoutCreatingLayer()
@@ -579,6 +799,7 @@ public class BgDeskConsoleEndToEndTests
     [StructLayout(LayoutKind.Sequential)] struct NativePoint { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder title, int length);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);

@@ -68,27 +68,33 @@ internal sealed class WindowView : Form
         return x >= 0 && y >= 0 && x < image.Width && y < image.Height ? new Point(x, y) : null;
     }
 
-    async Task<JsonObject> Request(JsonObject request)
+    async Task<JsonObject> Request(JsonObject request, bool initialFrame = false)
     {
         await _serial.WaitAsync();
         try
         {
             await _output.WriteLineAsync(request.ToJsonString());
-            var line = await _input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var line = await _input.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(initialFrame ? 75 : 10));
             var response = JsonNode.Parse(line ?? throw new IOException("Window helper disconnected"))!.AsObject();
             if ((string?)response["error"] is { } error) throw new IOException(error);
             return response;
         }
+        catch (TimeoutException)
+        {
+            // A late response must not be consumed by a subsequent input request.
+            _pipe.Dispose();
+            throw;
+        }
         finally { _serial.Release(); }
     }
 
-    async Task RefreshFrame()
+    async Task RefreshFrame(bool initialFrame = false)
     {
         if (_refreshing || IsDisposed) return;
         _refreshing = true;
         try
         {
-            var response = await Request(new JsonObject { ["op"] = "frame" });
+            var response = await Request(new JsonObject { ["op"] = "frame" }, initialFrame);
             using var stream = new MemoryStream(Convert.FromBase64String((string)response["png"]!));
             using var decoded = Image.FromStream(stream);
             var bitmap = new Bitmap(decoded);
@@ -101,6 +107,7 @@ internal sealed class WindowView : Form
             if (!IsDisposed)
             {
                 _timer.Stop(); _status.Text = "Window unavailable: " + error.Message;
+                var previous = _picture.Image; _picture.Image = null; previous?.Dispose();
             }
         }
         finally { _refreshing = false; }
@@ -119,7 +126,7 @@ internal sealed class WindowView : Form
         var startup = "bgdesk-window-ready-" + Guid.NewGuid().ToString("N");
         using var pipe = new NamedPipeServerStream(startup, PipeDirection.In, 1, PipeTransmissionMode.Byte,
             PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         var waiting = pipe.WaitForConnectionAsync(timeout.Token);
         var (viewerPid, note) = Layers.Launch(layer, Path.Combine(AppContext.BaseDirectory, "bgdeskw.exe"),
             $"window-view {sourcePipe} {startup} {pid}", null);
@@ -171,17 +178,23 @@ internal sealed class WindowView : Form
                 using var view = new WindowView(sourcePipe, pid);
                 view.Shown += async (_, _) =>
                 {
-                    await view.RefreshFrame();
-                    if (view._picture.Image is null)
+                    await view.RefreshFrame(initialFrame: true);
+                    if (view.IsDisposed || !readyPipe.IsConnected) return;
+                    try
                     {
-                        ready.WriteLine(new JsonObject { ["error"] = view._status.Text }.ToJsonString());
-                        view.Close();
+                        if (view._picture.Image is null)
+                        {
+                            ready.WriteLine(new JsonObject { ["error"] = view._status.Text }.ToJsonString());
+                            view.Close();
+                        }
+                        else
+                        {
+                            ready.WriteLine(new JsonObject { ["ready"] = true }.ToJsonString());
+                            view._timer.Start();
+                        }
                     }
-                    else
-                    {
-                        ready.WriteLine(new JsonObject { ["ready"] = true }.ToJsonString());
-                        view._timer.Start();
-                    }
+                    catch (IOException) { if (!view.IsDisposed) view.Close(); }
+                    catch (ObjectDisposedException) { if (!view.IsDisposed) view.Close(); }
                 };
                 Application.Run(view);
                 return 0;

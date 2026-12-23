@@ -250,6 +250,14 @@ static class Agent
         return HandleCore(q);
     }
 
+    static void EnsureViewerInput(Layer layer, JsonObject q, string op, bool real = false)
+    {
+        var points = new List<Point>();
+        if (q["x"] is not null && q["y"] is not null) points.Add(new Point(X(q), Y(q)));
+        if (q["path"] is JsonArray path)
+            points.AddRange(path.Select(node => new Point((int)node![0]!, (int)node[1]!)));
+        OwnedViewerCapture.PrepareInput(layer, points, op is "key" or "type", real);
+    }
     internal static JsonObject HandleCore(JsonObject q)
     {
         var op = (string)q["op"]!;
@@ -264,6 +272,14 @@ static class Agent
             if (q["path"] is JsonArray points)
                 q["path"] = new JsonArray(points.Select(p => (JsonNode)new JsonArray(ToCanvas((int)p![0]!, tile.X, tile.Width, "x"), ToCanvas((int)p[1]!, tile.Y, tile.Height, "y"))).ToArray());
             if (op == "screenshot") return Layers.RunInPlace(key, TileShot);
+            // An isolated handoff image may be composited above an unrelated window.
+            // Never route a click or key to pixels from a different application.
+            Layers.RunInPlace(key, layer =>
+            {
+                if (layer.WindowViewProcesses.Count == 0) return true;
+                EnsureViewerInput(layer, q, op);
+                return true;
+            });
             if (op == "key" && WholeScreenChord((string)q["keys"]!) is { } chord)
                 throw new ArgumentException($"{chord} acts on the whole screen, which other agents share, so it is not available. Use the window's own controls instead.");
         }
@@ -321,7 +337,7 @@ static class Agent
                     var at = new Point(X(q), Y(q));
                     var clicks = (int?)q["count"] ?? 1;
                     var secondOfDouble = (bool?)q["double"] == true;
-                    switch (Layers.RunInPlace(key, layer => Fusion.Click(layer, at, clicks, ctrl, shift, secondOfDouble), sendsInput: true))
+                    switch (Layers.RunInPlace(key, layer => { EnsureViewerInput(layer, q, op); return Fusion.Click(layer, at, clicks, ctrl, shift, secondOfDouble); }, sendsInput: true))
                     {
                         case Fusion.Outcome.Done:
                             return InPlace(key);
@@ -337,17 +353,17 @@ static class Agent
                     break;
                 case "mouse_move":
                     var hoverAt = new Point(X(q), Y(q));
-                    if (Layers.RunInPlace(key, layer => Fusion.Move(layer, hoverAt), sendsInput: true) == Fusion.Outcome.Done) return new JsonObject { ["route"] = "in-place" };
+                    if (Layers.RunInPlace(key, layer => { EnsureViewerInput(layer, q, op); return Fusion.Move(layer, hoverAt); }, sendsInput: true) == Fusion.Outcome.Done) return new JsonObject { ["route"] = "in-place" };
                     break;
                 case "type":
-                    if (Layers.RunInPlace(key, layer => Fusion.Type(layer, (string)q["text"]!), sendsInput: true) == Fusion.Outcome.Done) return InPlace(key);
+                    if (Layers.RunInPlace(key, layer => { EnsureViewerInput(layer, q, op); return Fusion.Type(layer, (string)q["text"]!); }, sendsInput: true) == Fusion.Outcome.Done) return InPlace(key);
                     break;
                 case "key":
-                    if (Layers.RunInPlace(key, layer => Fusion.Key(layer, (string)q["keys"]!), sendsInput: true) == Fusion.Outcome.Done) return InPlace(key);
+                    if (Layers.RunInPlace(key, layer => { EnsureViewerInput(layer, q, op); return Fusion.Key(layer, (string)q["keys"]!); }, sendsInput: true) == Fusion.Outcome.Done) return InPlace(key);
                     break;
                 case "scroll":
                     var where = new Point(X(q), Y(q));
-                    if (Layers.RunInPlace(key, layer => Fusion.Scroll(layer, where, (string?)q["direction"] ?? "down", (int?)q["amount"] ?? 3), sendsInput: true) == Fusion.Outcome.Done)
+                    if (Layers.RunInPlace(key, layer => { EnsureViewerInput(layer, q, op); return Fusion.Scroll(layer, where, (string?)q["direction"] ?? "down", (int?)q["amount"] ?? 3); }, sendsInput: true) == Fusion.Outcome.Done)
                         return InPlace(key);
                     break;
             }
@@ -364,6 +380,8 @@ static class Agent
         // Everything below needs the one pointer and keyboard, so it takes a turn.
         return Layers.Run(key, layer =>
         {
+            if (layer.WindowViewProcesses.Count > 0 && (op is "click" or "mouse_move" or "scroll" or "drag" or "key" or "type" or "user_down" or "user_move" or "user_up"))
+                EnsureViewerInput(layer, q, op, real: true);
             switch (op)
             {
                 case "clipboard_formats":
@@ -488,12 +506,15 @@ static class Agent
     {
         var tile = layer.Tile;
         var bmp = new Bitmap(tile.Width, tile.Height, PixelFormat.Format24bppRgb);
-        using (var g = Graphics.FromImage(bmp))
+        try
         {
-            g.CopyFromScreen(tile.Location, Point.Empty, tile.Size);
+            using var g = Graphics.FromImage(bmp);
+            if (layer.WindowViewProcesses.Count > 0) OwnedViewerCapture.Capture(layer, g);
+            else g.CopyFromScreen(tile.Location, Point.Empty, tile.Size);
             at = DrawPointer(g, layer);
+            return bmp;
         }
-        return bmp;
+        catch { bmp.Dispose(); throw; }
     }
 
     /// <summary>Draws the pointer onto a picture of the layer's tile. Returns where it is in the tile, or (-1, -1) when it is not shown.</summary>

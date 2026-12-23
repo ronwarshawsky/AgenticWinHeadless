@@ -71,7 +71,9 @@ static class Mcp
         Tool("list_handoff_windows", "List visible windows in the current desktop session eligible for handoff."),
         Tool("open_console_view", "Open a read-only live view of one existing process's visible console buffer.",
             new JsonObject { ["pid"] = P("integer", "Process ID attached to the console") }, "pid"),
-        Tool("open_window_view", "Open an interactive background view of an explicitly selected window. The application stays in its original session.",
+        Tool("open_window_view", "Open an interactive background view of an explicitly selected window. The application stays in its original session. For Chrome or Edge, enable remote debugging in chrome://inspect/#remote-debugging or edge://inspect and approve the browser's connection prompt. Debugging access can expose the browser profile to the connected client.",
+
+
             new JsonObject { ["pid"] = P("integer", "Window owner process ID"), ["hwnd"] = P("integer", "Top-level Windows window handle") }, "pid", "hwnd"),
         Tool("close_window_view", "Close one background window view and return control without closing the source app or other layer windows.",
             new JsonObject { ["viewer_pid"] = P("integer", "Viewer PID returned by open_window_view") }, "viewer_pid"),

@@ -66,6 +66,7 @@ public class BgDeskSkillMcpTests
             var skill = (string)read["result"]!["contents"]![0]!["text"]!;
             StringAssert.Contains(skill, "name: bgdesk");
             StringAssert.Contains(skill, "agenticwinheadless");
+            StringAssert.Contains(skill, "chrome://inspect/#remote-debugging");
             var description = skill.Split('\n').First(line => line.StartsWith("description: "))["description: ".Length..].TrimEnd('\r');
             Assert.AreEqual(description, (string?)list["result"]!["resources"]![0]!["description"]);
             var get = await Tool(4, "get_skill");
